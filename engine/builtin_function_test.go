@@ -57,6 +57,7 @@ func TestDynamicSourceRopeOverLimit(t *testing.T) {
 				_, err := r.Call(c.fn, Undefined(), c.args)
 				assert.EqualError(t, err, fmt.Sprintf("RangeError: Source text of %d code units is longer than the %d bytes this realm compiles at run time (MaxDynamicSource)", c.want, DefaultMaxDynamicSource))
 				assert.Equal(t, strRope, s.kind, "not flattened")
+				assert.Nil(t, s.flat.Load(), "not flattened")
 				assert.NotNil(t, s.left)
 			})
 		}

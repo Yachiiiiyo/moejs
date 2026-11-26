@@ -72,6 +72,11 @@ type (
 	// AllocLimitError is the Value of the *InterruptedError a call returns
 	// when it runs out of its allocation budget.
 	AllocLimitError = engine.AllocLimitError
+	// LiveLimitError is returned by CheckLiveLimit when the live JS heap
+	// exceeds Options.MaxLiveBytes.
+	LiveLimitError = engine.LiveLimitError
+	// Stats is a snapshot of a Runtime's resource usage and lifetime counters.
+	Stats = engine.Stats
 )
 
 // Arg returns args[i], or undefined when there are fewer arguments.
@@ -79,15 +84,16 @@ var Arg = engine.Arg
 
 // Value constructors, for host functions. None allocates except String.
 var (
-	Undefined = engine.Undefined
-	Null      = engine.Null
-	Bool      = engine.Bool
-	Number    = engine.NumberValue
-	Int       = engine.Int64Value
+	Undefined   = engine.Undefined
+	Null        = engine.Null
+	Bool        = engine.Bool
+	Number      = engine.NumberValue
+	Int         = engine.Int64Value
+	ObjectValue = engine.ObjectValue
 )
 
 // String converts a Go string.
-func String(s string) Value { return engine.StringValue(engine.FromGoString(s)) }
+func String(s string) Value { return engine.StringValue(engine.FromHostString(s)) }
 
 var (
 	// ErrHookNotFound is returned when a hook's export or one of its members
@@ -111,9 +117,12 @@ var (
 	// because that error unwraps to an *AllocLimitError.
 	ErrAllocLimit = engine.ErrAllocLimit
 	// ErrResultTooLarge is returned by ToGo, Unmarshal, ToGoInto and
-	// AppendJSON when the estimated result exceeds MaxResultBytes. The
-	// runtime is not interrupted.
+	// AppendJSON when the estimated result exceeds MaxResultBytes or
+	// MaxResultNodes. The runtime is not interrupted.
 	ErrResultTooLarge = engine.ErrResultTooLarge
+	// ErrLiveLimit is the sentinel for a live heap limit violation returned by
+	// Runtime.CheckLiveLimit (wrapped in *LiveLimitError).
+	ErrLiveLimit = engine.ErrLiveLimit
 )
 
 // SyntaxError is a parse or early error in module source.

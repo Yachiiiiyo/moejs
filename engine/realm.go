@@ -75,6 +75,21 @@ type RealmOptions struct {
 	// MaxResultBytes bounds one host export (ToGo, Unmarshal, ToGoInto,
 	// AppendJSON). Zero means no bound. It does not interrupt the realm.
 	MaxResultBytes int64
+
+	// MaxResultNodes bounds the number of exported nodes (values, objects,
+	// arrays, primitives) produced by one host export (ToGo, Unmarshal,
+	// ToGoInto, AppendJSON). Zero means no bound. Exceeding it returns
+	// ErrResultTooLarge and does not interrupt the realm.
+	MaxResultNodes int64
+
+	// MaxLiveBytes is the live heap threshold checked by CheckLiveLimit.
+	// Zero or negative means no limit.
+	MaxLiveBytes int64
+
+	// MaxCallDepth overrides the default call frame limit (MaxCallDepth = 512)
+	// before "Maximum call stack size exceeded". Zero or negative uses the
+	// default.
+	MaxCallDepth int
 }
 
 // Intrinsics holds the intrinsic objects of a realm. A realm points at its
@@ -276,6 +291,14 @@ type realmLazy struct {
 	// allocOverrun is the first budget overrun of the outermost entry
 	// (alloc.go). Only the goroutine running the realm reads or writes it.
 	allocOverrun *AllocLimitError
+	// Telemetry and optional limits kept in realmLazy so Realm stays in the
+	// 320-byte size class.
+	allocLimitHits  int64
+	lastLive        int64
+	maxLiveBytes    int64
+	resultMaxNodes  int64
+	resultUsedNodes int64
+	maxCallDepth    int32 // 0 means default MaxCallDepth (512)
 }
 
 // lazyState returns the realm's rarely used state, creating it on first use.
@@ -309,6 +332,15 @@ func NewRealmWith(opts RealmOptions) *Realm {
 	r.SetDynamicCodeDisabled(opts.DisableDynamicCode)
 	if opts.MaxResultBytes > 0 {
 		r.resultMax = opts.MaxResultBytes
+	}
+	if opts.MaxResultNodes > 0 {
+		r.lazyState().resultMaxNodes = opts.MaxResultNodes
+	}
+	if opts.MaxLiveBytes > 0 {
+		r.lazyState().maxLiveBytes = opts.MaxLiveBytes
+	}
+	if opts.MaxCallDepth > 0 {
+		r.SetMaxCallDepth(opts.MaxCallDepth)
 	}
 	return r
 }
@@ -443,7 +475,7 @@ func newSharedRealm() *Realm {
 	r := &Realm{Intrinsics: tpl.Intrinsics, sharedIntrinsics: true}
 	r.stackCapture, r.stackCaptureInto, r.stackFormat = defaultStackCapture, defaultStackCaptureInto, defaultStackFormat
 	r.nullProtoRoot, r.plainRoot, r.arrayRoot, r.funcShape = tpl.nullRoot, tpl.plainRoot, tpl.arrayRoot, tpl.funcShape
-	g := &Object{shape: tpl.globalShape, proto: r.ObjectPrototype, class: ClassObject, flags: flagExtensible | flagHasLazy, internal: r}
+	g := &Object{shape: tpl.globalShape, proto: r.ObjectPrototype, class: ClassObject, flags: flagExtensible | flagHasLazy, extra: extraKeepShape, internal: r}
 	r.coldGlobals = 1<<len(coldGlobalKeys) - 1
 	g.slots = make([]Value, len(tpl.globalSlots), tpl.globalSlotsCap)
 	copy(g.slots, tpl.globalSlots)
@@ -649,6 +681,7 @@ func (r *Realm) newConstructor(name *String, length int, call NativeFunc, ctor N
 
 func (r *Realm) initGlobal() {
 	g := r.newObject(ClassObject, r.plainRoot)
+	g.KeepShape()
 	g.slots = r.allocSlotsCap(48)
 	r.Global = g
 	// Shared realms bind the intrinsics read-only (lockdown model); mutable

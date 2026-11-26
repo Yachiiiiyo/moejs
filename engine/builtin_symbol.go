@@ -99,7 +99,7 @@ func symbolCall(r *Realm, this Value, args []Value) (Value, error) {
 		if desc, err = r.ToString(d); err != nil {
 			return Undefined(), err
 		}
-		desc.flatten() // symbols are immutable: never flatten on a later read
+		desc = desc.flatten() // symbols are immutable: keep flat string directly
 	}
 	return SymbolValue(NewSymbol(desc)), nil
 }

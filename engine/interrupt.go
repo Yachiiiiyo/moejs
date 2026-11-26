@@ -1,9 +1,11 @@
 package engine
 
-// interruptPayload boxes the value passed to Interrupt so it can be published
-// atomically alongside the flag.
+// interruptPayload boxes the value passed to Interrupt alongside the
+// cumulative interrupt count so both are published atomically with zero
+// fields added to Realm and zero races against realmLazy.
 type interruptPayload struct {
-	v any
+	v     any
+	count int64
 }
 
 // Interrupt requests that the running program stop. It is safe to call from
@@ -11,7 +13,18 @@ type interruptPayload struct {
 // function entry, natives through CheckInterrupt. A later Interrupt
 // replaces the payload.
 func (r *Realm) Interrupt(v any) {
-	r.interruptValue.Store(&interruptPayload{v: v})
+	next := &interruptPayload{v: v}
+	for {
+		old := r.interruptValue.Load()
+		if old != nil {
+			next.count = old.count + 1
+		} else {
+			next.count = 1
+		}
+		if r.interruptValue.CompareAndSwap(old, next) {
+			break
+		}
+	}
 	r.interruptFlag.Store(1)
 }
 
@@ -20,7 +33,20 @@ func (r *Realm) Interrupt(v any) {
 // interrupts again, and the outermost return reports the overrun.
 func (r *Realm) ClearInterrupt() {
 	r.interruptFlag.Store(0)
-	r.interruptValue.Store(nil)
+	var cleared *interruptPayload
+	for {
+		old := r.interruptValue.Load()
+		if old == nil || old.v == nil {
+			return
+		}
+		if cleared == nil {
+			cleared = &interruptPayload{}
+		}
+		cleared.count = old.count
+		if r.interruptValue.CompareAndSwap(old, cleared) {
+			return
+		}
+	}
 }
 
 // Interrupted reports whether an interrupt is pending (one atomic load).

@@ -256,8 +256,8 @@ func strSlot(g string) int {
 	return int(k * 0x9E3779B97F4A7C15 >> (64 - hostStrBits))
 }
 
-// str is FromGoString with the String header carved from a chunk; an ASCII
-// Go string already converted this period yields the same String.
+// str is FromHostString with the String header carved from a chunk; a Go
+// string already converted this period yields the same String.
 func (h *hostHeap) str(g string) *String {
 	if len(g) == 0 {
 		return emptyString
@@ -274,19 +274,13 @@ func (h *hostHeap) str(g string) *String {
 	h.strings = h.strings[:n+1]
 	h.used.strings++
 	s := &h.strings[n]
-	if len(g) >= jsonPlainMin {
-		if ascii, plain := jsonASCII(g); ascii {
-			*s = String{s: g, n: int32(len(g)), kind: strASCII, jsonPlain: plain}
-			h.strs[slot] = s
-			return s
-		}
-	} else if isASCII(g) {
-		*s = String{s: g, n: int32(len(g)), kind: strASCII}
+	initHostString(s, g)
+	if s.kind == strASCII {
 		h.strs[slot] = s
-		return s
 	}
-	u := appendUTF16(make([]uint16, 0, len(g)), g)
-	*s = String{u: u, n: int32(len(u)), kind: strUTF16}
+	if h.r.allocMax > 0 && s.kind == strLazy {
+		h.r.chargeNote(s.lazyDecodedCost())
+	}
 	return s
 }
 
@@ -979,13 +973,17 @@ func hostLen(src any) int {
 // string's Go form; like it, it is false for a g that is not valid UTF-8
 // (materialization replaced its bad bytes).
 func hostStringEquals(s *String, g string) bool {
-	if s.kind == strRope {
-		s.flatten()
-	}
 	if s.kind == strASCII {
 		return s.s == g
 	}
-	u, i := s.u, 0
+	if s.kind == strLazy && s.lazyFlags&lazyValidUTF8 != 0 {
+		return s.s == g
+	}
+	f := s.flatten()
+	if f.kind == strASCII {
+		return f.s == g
+	}
+	u, i := f.u, 0
 	for _, c := range g {
 		if c < 0x10000 {
 			if i >= len(u) || u[i] != uint16(c) {

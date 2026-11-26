@@ -85,11 +85,9 @@ func uriEncode(r *Realm, v Value, unescaped *uriSet) (Value, error) {
 	if err != nil {
 		return Undefined(), err
 	}
-	if s.kind == strRope {
-		s.flatten()
-	}
-	if s.kind == strASCII {
-		str := s.s
+	f := s.flatten()
+	if f.kind == strASCII {
+		str := f.s
 		extra := 0
 		for i := range len(str) {
 			if !unescaped.has(str[i]) {
@@ -113,7 +111,7 @@ func uriEncode(r *Realm, v Value, unescaped *uriSet) (Value, error) {
 		}
 		return StringValue(asciiString(bytesToString(b))), nil
 	}
-	u := s.u
+	u := f.u
 	b := make([]byte, 0, len(u)*3)
 	var tmp [4]byte
 	for i := 0; i < len(u); i++ {

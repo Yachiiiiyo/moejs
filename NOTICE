@@ -8,3 +8,4 @@ Modifications by Yachiyo-5i (since 2026-10-31 maintained as Yachiiiiyo):
 - 2026-10: added a per-call allocation budget (Options.MaxAllocBytes) and a
   separate host-export bound (Options.MaxResultBytes).
 - 2026-10: moved the repository to github.com/Yachiiiiyo/moejs and changed the Go module path accordingly.
+- 2026-11: hardened concurrency and safety (race-free String flatten/Hash, linear UTF-16 string search, dynamic IsForeign check, bounded Array.prototype.concat), added native Uint8Array bridge, Global KeepShape, ObjectTemplate, Runtime.RunContext, ParseJSONString, lazy UTF-8 string decoding, native O(n*m) RegExp matcher with literal pre-scan and lazy RE2 compile, AllocLimitError JS stack traces, live heap measurement (MeasureLive/MaxLiveBytes), MaxResultNodes, Runtime.Stats, configurable MaxCallDepth, and re-recorded default.pgo under github.com/Yachiiiiyo/moejs.

@@ -104,6 +104,15 @@ const (
 	flagHostNode
 )
 
+// Object extra flag bits (stored in Object.extra, using existing struct padding).
+const (
+	// extraKeepShape marks an object (the global object) that resists switching
+	// to dictionary mode: it grows its shape up to maxKeepShapeProps properties
+	// and compacts its shape on interior property deletion (up to
+	// maxKeepShapeDeleteProps) so global inline caches stay active.
+	extraKeepShape uint8 = 1 << iota
+)
+
 // denseGrowLimit bounds how far past the dense storage an indexed write may
 // land before the object switches that index to sparse storage.
 const denseGrowLimit = 1024
@@ -116,6 +125,7 @@ type Object struct {
 	proto    *Object // [[Prototype]]; nil for null
 	class    Class
 	flags    uint8
+	extra    uint8
 	internal any        // *FunctionData, *ArrayData, *String, *primitiveWrapper, *lazyProps, ...
 	dict     *dictProps // dictionary-mode named properties and/or sparse elements
 }
@@ -237,6 +247,14 @@ func (r *Realm) readOnlyError(o *Object, key PropertyKey) error {
 func (o *Object) IsDictionaryMode() bool {
 	o.materializeHost()
 	return o.flags&flagDict != 0
+}
+
+// KeepShape marks o to stay in shape mode across larger property counts
+// (up to maxKeepShapeProps) and interior property deletions (up to
+// maxKeepShapeDeleteProps) so inline caches on o remain effective.
+func (o *Object) KeepShape() {
+	o.mustBeMutable()
+	o.extra |= extraKeepShape
 }
 
 // IsCallable reports whether the object has a [[Call]] internal method: a
@@ -430,7 +448,11 @@ func (o *Object) lookupNamed(key PropertyKey) (*Value, uint8, bool) {
 // addNamed appends a named property that is known to be absent.
 func (o *Object) addNamed(r *Realm, key PropertyKey, cell propCell) {
 	if o.flags&flagDict == 0 {
-		if o.shape.count < maxShapeProps {
+		limit := uint32(maxShapeProps)
+		if o.extra&extraKeepShape != 0 {
+			limit = maxKeepShapeProps
+		}
+		if o.shape.count < limit {
 			if len(o.slots) == cap(o.slots) {
 				if r.chargeSliceGrow(cap(o.slots), len(o.slots)+1) != nil {
 					return
@@ -478,6 +500,16 @@ func (o *Object) removeNamed(r *Realm, key PropertyKey) {
 			o.shape = o.shape.parent
 			o.slots[slot] = Value{}
 			o.slots = o.slots[:slot]
+			r.bumpEpoch(o)
+			return
+		}
+		if o.extra&extraKeepShape != 0 && o.shape.count <= maxKeepShapeDeleteProps {
+			props := o.shape.Props()
+			o.shape = o.shape.removeSlot(r, props, slot)
+			copy(o.slots[slot:], o.slots[slot+1:])
+			last := len(o.slots) - 1
+			o.slots[last] = Value{}
+			o.slots = o.slots[:last]
 			r.bumpEpoch(o)
 			return
 		}

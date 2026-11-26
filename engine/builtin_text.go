@@ -192,10 +192,13 @@ func textEncoderEncodeInto(r *Realm, this Value, args []Value) (Value, error) {
 // utf8Length returns the length of the UTF-8 encoding of s, lone surrogates
 // counted as U+FFFD, honouring the interrupt flag on long strings.
 func (r *Realm) utf8Length(s *String) (int, error) {
+	if s.kind == strLazy && s.lazyFlags&lazyValidUTF8 != 0 {
+		return len(s.s), nil
+	}
 	if s.IsASCII() {
 		return s.Len(), nil
 	}
-	u, n := s.u, 0
+	u, n := s.UTF16(), 0
 	for i := 0; i < len(u); {
 		stop := min(len(u), i+copyBytesChunk)
 		for ; i < stop; i++ {
@@ -238,7 +241,7 @@ func (r *Realm) encodeUTF8(dst []byte, s *String) (read, written int, err error)
 		}
 		return n, n, nil
 	}
-	u := s.u
+	u := s.UTF16()
 	for read < len(u) {
 		stop := min(len(u), read+copyBytesChunk)
 		i, w := encodeUTF16Units(dst[written:], u, read, stop)

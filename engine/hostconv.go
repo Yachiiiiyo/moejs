@@ -93,7 +93,11 @@ func (r *Realm) fromGoOther(v any) (Value, error) {
 	}
 	switch x := v.(type) {
 	case string:
-		return StringValue(FromGoString(x)), nil
+		s, err := r.fromHostString(x)
+		if err != nil {
+			return Undefined(), err
+		}
+		return StringValue(s), nil
 	case NativeFunc:
 		return ObjectValue(r.NewNativeFunction(AtomEmpty, 0, x)), nil
 	case func(*Realm, Value, []Value) (Value, error):
@@ -402,6 +406,9 @@ func (st *toGoState) add(o *Object, out any) {
 }
 
 func (r *Realm) toGo(v Value, st *toGoState) (any, error) {
+	if err := r.chargeResultNodes(1); err != nil {
+		return nil, err
+	}
 	switch v.Type() {
 	case TypeUndefined, TypeNull, TypeHole:
 		return nil, nil
@@ -431,6 +438,11 @@ func (r *Realm) toGo(v Value, st *toGoState) (any, error) {
 	o := v.AsObject()
 	if o.flags&flagHostNode != 0 {
 		if src, ok := o.HostValue(); ok {
+			if r.lazy != nil && r.lazy.resultMaxNodes > 0 {
+				if err := r.countHostResultNodes(src); err != nil {
+					return nil, err
+				}
+			}
 			return src, nil // unmodified: the Go value it was converted from
 		}
 	}
@@ -468,6 +480,9 @@ func (r *Realm) collectionToGo(o *Object, c *collection, st *toGoState) (any, er
 	n := c.size()
 	cur := c.cursor()
 	if o.class == ClassSet {
+		if err := r.checkResultNodesAhead(int64(n)); err != nil {
+			return nil, err
+		}
 		if err := r.chargeResult(int64(n) * 16); err != nil {
 			return nil, err
 		}
@@ -485,6 +500,9 @@ func (r *Realm) collectionToGo(o *Object, c *collection, st *toGoState) (any, er
 			}
 		}
 		return out, nil
+	}
+	if err := r.checkResultNodesAhead(int64(n) * 2); err != nil {
+		return nil, err
 	}
 	if err := r.chargeResult(int64(n) * 32); err != nil {
 		return nil, err
@@ -512,6 +530,9 @@ func (r *Realm) collectionToGo(o *Object, c *collection, st *toGoState) (any, er
 func (r *Realm) toGoContainer(o *Object, v Value, st *toGoState) (any, error) {
 	if o.class == ClassArray {
 		n := int(o.ArrayLength())
+		if err := r.checkResultNodesAhead(int64(n)); err != nil {
+			return nil, err
+		}
 		if err := r.chargeResult(int64(n) * 16); err != nil {
 			return nil, err
 		}
@@ -549,6 +570,9 @@ func (r *Realm) toGoContainer(o *Object, v Value, st *toGoState) (any, error) {
 			if props[i].attrs&attrEnumerable != 0 && props[i].key.IsString() {
 				n++
 			}
+		}
+		if err := r.checkResultNodesAhead(int64(n)); err != nil {
+			return nil, err
 		}
 		if err := r.chargeResult(int64(n) * 48); err != nil {
 			return nil, err
@@ -594,6 +618,9 @@ func (r *Realm) toGoContainer(o *Object, v Value, st *toGoState) (any, error) {
 		}
 		return nil, nil
 	}
+	if err := r.checkResultNodesAhead(int64(len(keys))); err != nil {
+		return nil, err
+	}
 	if err := r.chargeResult(int64(len(keys)) * 48); err != nil {
 		return nil, err
 	}
@@ -612,4 +639,77 @@ func (r *Realm) toGoContainer(o *Object, v Value, st *toGoState) (any, error) {
 		}
 	}
 	return out, nil
+}
+
+// countHostResultNodes accounts for the descendant nodes inside an unmodified
+// host container returned directly by ToGo (the root container itself was
+// already counted by toGo).
+func (r *Realm) countHostResultNodes(root any) error {
+	stack := []any{root}
+	first := true
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if !first {
+			if err := r.chargeResultNodes(1); err != nil {
+				return err
+			}
+		}
+		first = false
+		switch x := cur.(type) {
+		case map[string]any:
+			if err := r.checkResultNodesAhead(int64(len(x))); err != nil {
+				return err
+			}
+			for _, v := range x {
+				switch v.(type) {
+				case map[string]any, map[string]string, map[string][]string, []any, []string, []map[string]any:
+					stack = append(stack, v)
+				default:
+					if err := r.chargeResultNodes(1); err != nil {
+						return err
+					}
+				}
+			}
+		case []any:
+			if err := r.checkResultNodesAhead(int64(len(x))); err != nil {
+				return err
+			}
+			for _, v := range x {
+				switch v.(type) {
+				case map[string]any, map[string]string, map[string][]string, []any, []string, []map[string]any:
+					stack = append(stack, v)
+				default:
+					if err := r.chargeResultNodes(1); err != nil {
+						return err
+					}
+				}
+			}
+		case []map[string]any:
+			if err := r.checkResultNodesAhead(int64(len(x))); err != nil {
+				return err
+			}
+			for _, m := range x {
+				stack = append(stack, m)
+			}
+		case map[string]string:
+			if err := r.chargeResultNodes(int64(len(x))); err != nil {
+				return err
+			}
+		case []string:
+			if err := r.chargeResultNodes(int64(len(x))); err != nil {
+				return err
+			}
+		case map[string][]string:
+			if err := r.checkResultNodesAhead(int64(len(x))); err != nil {
+				return err
+			}
+			for _, list := range x {
+				if err := r.chargeResultNodes(1 + int64(len(list))); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
 }

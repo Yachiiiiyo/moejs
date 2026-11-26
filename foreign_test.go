@@ -31,10 +31,11 @@ func loadRuntime(t *testing.T, src string) (*moejs.Runtime, *moejs.Module) {
 }
 
 // TestForeignFunctions checks the realm-affinity contract at the root
-// boundary: a function or generator of another runtime passed to Call,
-// SetGlobal, FromGo or a settler of NewPromise is ErrForeign, not a Go panic or a wrong result from
-// inline caches indexed in the wrong table. Dynamic functions and shared
-// intrinsics run anywhere.
+// boundary: a function or generator of another runtime (including dynamic
+// functions created by eval or Function) passed to Call, SetGlobal, FromGo
+// or a settler of NewPromise is ErrForeign, not a Go panic or a wrong result
+// from inline caches indexed in the wrong table. Shared intrinsics run
+// anywhere.
 func TestForeignFunctions(t *testing.T) {
 	rtB, mB := loadRuntime(t, foreignSource)
 	o, err := rtB.Call(mustHook(t, mB, "mk"))
@@ -101,13 +102,19 @@ export function own() { return h; }`)
 	require.NoError(t, err)
 	assert.Equal(t, "6", res.String())
 
-	// Dynamic code binds its caches in the calling realm; a shared
-	// intrinsic belongs to no realm; a function of the runtime itself is
-	// not foreign.
+	// Dynamic functions (new Function / eval) belong to their creating runtime
+	// and are rejected as ErrForeign in another runtime.
 	dyn, _ := rtB.Export("dyn")
-	res, err = rtA.Call(callIt, dyn, o)
-	require.NoError(t, err)
-	assert.Equal(t, "6", res.String())
+	_, err = rtA.Call(callIt, dyn, o)
+	assert.ErrorIs(t, err, moejs.ErrForeign)
+	_, err = rtA.FromGo(dyn)
+	assert.ErrorIs(t, err, moejs.ErrForeign)
+	assert.ErrorIs(t, rtA.SetGlobal("dyn", dyn), moejs.ErrForeign)
+	_, resolveDyn, rejectDyn := rtA.NewPromise()
+	assert.ErrorIs(t, resolveDyn(dyn), moejs.ErrForeign)
+	assert.ErrorIs(t, rejectDyn(dyn), moejs.ErrForeign)
+	// A shared intrinsic belongs to no realm; a function of the runtime itself
+	// is not foreign.
 	parse, _ := rtB.Export("parse")
 	res, err = rtA.Call(callIt, parse, moejs.String("7"))
 	require.NoError(t, err)

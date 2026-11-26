@@ -1,0 +1,50 @@
+package moejs
+
+import "context"
+
+// RunContext runs fn on rt and interrupts rt with context.Cause(ctx) if ctx
+// ends before fn returns.
+//
+// If rt already has a pending interrupt or ctx is already done, fn is not
+// called and an *InterruptedError is returned. When ctx.Done() == nil (such as
+// context.Background), RunContext invokes fn directly with no callback or
+// channel overhead.
+//
+// Otherwise RunContext registers a context.AfterFunc that interrupts rt and
+// joins any already-started callback before RunContext returns (including when
+// fn panics), so a cancellation callback can never leak into a later user of a
+// pooled runtime.
+//
+// If fn returns a non-nil error, RunContext returns it unchanged. If fn
+// returns nil after ctx ended, RunContext returns an *InterruptedError
+// carrying context.Cause(ctx).
+func (rt *Runtime) RunContext(ctx context.Context, fn func(*Runtime) error) (err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := rt.realm.CheckInterrupt(); err != nil {
+		return err
+	}
+	if ctx.Err() != nil {
+		return &InterruptedError{Value: context.Cause(ctx)}
+	}
+	if ctx.Done() == nil {
+		return fn(rt)
+	}
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		rt.Interrupt(context.Cause(ctx))
+		close(done)
+	})
+	defer func() {
+		if !stop() {
+			<-done
+		}
+		if err == nil {
+			if cause := context.Cause(ctx); cause != nil {
+				err = &InterruptedError{Value: cause}
+			}
+		}
+	}()
+	return fn(rt)
+}

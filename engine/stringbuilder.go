@@ -56,10 +56,7 @@ func (sb *StringBuilder) spill(c int) {
 // growFor reserves n code units in the storage kind of s, so that copying
 // from a UTF-16 string never goes through the ASCII buffer and an upgrade.
 func (sb *StringBuilder) growFor(s *String, n int) {
-	if s.kind == strRope {
-		s.flatten()
-	}
-	if s.kind == strUTF16 && sb.u == nil && sb.b == nil && sb.n == 0 {
+	if !s.IsASCII() && sb.u == nil && sb.b == nil && sb.n == 0 {
 		sb.u = make([]uint16, 0, n)
 		return
 	}
@@ -188,15 +185,18 @@ func (sb *StringBuilder) WriteGoString(s string) {
 
 // WriteString appends a JavaScript string.
 func (sb *StringBuilder) WriteString(s *String) {
-	if s.kind == strRope {
-		s.flatten()
+	if s.kind == strLazy && s.lazyFlags&lazyASCII == 0 {
+		sb.upgrade()
+		sb.u = appendLazyUnits(sb.u, s)
+		return
 	}
-	if s.kind == strASCII {
-		sb.writeASCIIBytes(s.s)
+	f := s.flatten()
+	if f.kind == strASCII {
+		sb.writeASCIIBytes(f.s)
 		return
 	}
 	sb.upgrade()
-	sb.u = append(sb.u, s.u...)
+	sb.u = append(sb.u, f.u...)
 }
 
 // WriteUTF16 appends raw code units: one at a time until the first unit >=

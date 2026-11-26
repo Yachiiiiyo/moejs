@@ -237,8 +237,8 @@ func (r *Realm) resumeFrame(g *genFrame, v, mode Value) (Value, error) {
 	if top > len(st.stack) {
 		if r.allocMax <= 0 {
 			r.growStackFast(top)
-		} else {
-			r.growStackLimited(top)
+		} else if err := r.growStackLimited(top); err != nil {
+			return Undefined(), err
 		}
 	}
 	regs := st.stack[base:top:top]
@@ -248,9 +248,11 @@ func (r *Realm) resumeFrame(g *genFrame, v, mode Value) (Value, error) {
 	}
 	fi := st.nframes
 	if fi == len(st.frames) {
-		nf := make([]frameInfo, max(initialFrames, 2*len(st.frames)))
-		copy(nf, st.frames)
-		st.frames = nf
+		if r.allocMax <= 0 {
+			r.growFramesFast()
+		} else if err := r.growFramesLimited(); err != nil {
+			return Undefined(), err
+		}
 	}
 	st.frames[fi] = frameInfo{fn: g.fn, pc: g.pc, base: uint32(base)}
 	st.nframes = fi + 1

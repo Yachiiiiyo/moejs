@@ -292,8 +292,8 @@ func (r *Realm) callStack(fn *Object, this Value, args ...Value) (Value, error) 
 	if sp+n > len(st.stack) {
 		if r.allocMax <= 0 {
 			r.growStackFast(sp + n)
-		} else {
-			r.growStackLimited(sp + n)
+		} else if err := r.growStackLimited(sp + n); err != nil {
+			return Undefined(), err
 		}
 	}
 	copy(st.stack[sp:], args)

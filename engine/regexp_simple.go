@@ -400,29 +400,31 @@ func (p *simpleParser) decimal() (int, bool) {
 // find returns the leftmost match of c in s at or after from as code-unit
 // positions, or ok == false.
 func (c *simpleClass) find(s *String, from int) (start, end int, ok bool) {
-	if s.kind == strRope {
-		s.flatten()
+	a, isASCII := s.ASCII()
+	var u []uint16
+	if !isASCII {
+		u = s.UTF16()
 	}
-	n := int(s.n)
+	n := s.Len()
 	i := from
 	for i < n {
 		// Skip to the first unit in the set: one character's with
 		// IndexByte, as RE2 skips to a literal.
-		if s.kind == strASCII && c.one >= 0 {
+		if isASCII && c.one >= 0 {
 			k := -1
 			if c.one < 0x80 {
-				k = strings.IndexByte(s.s[i:], byte(c.one))
+				k = strings.IndexByte(a[i:], byte(c.one))
 			}
 			if k < 0 {
 				return 0, 0, false
 			}
 			i += k
-		} else if s.kind == strASCII {
-			for i < n && !c.set.has(uint16(s.s[i])) {
+		} else if isASCII {
+			for i < n && !c.set.has(uint16(a[i])) {
 				i++
 			}
 		} else {
-			for i < n && !c.set.has(s.u[i]) {
+			for i < n && !c.set.has(u[i]) {
 				i++
 			}
 		}
@@ -437,12 +439,12 @@ func (c *simpleClass) find(s *String, from int) (start, end int, ok bool) {
 			limit = i + c.max
 		}
 		j := i + 1
-		if s.kind == strASCII {
-			for j < limit && c.set.has(uint16(s.s[j])) {
+		if isASCII {
+			for j < limit && c.set.has(uint16(a[j])) {
 				j++
 			}
 		} else {
-			for j < limit && c.set.has(s.u[j]) {
+			for j < limit && c.set.has(u[j]) {
 				j++
 			}
 		}

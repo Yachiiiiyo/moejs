@@ -1153,6 +1153,15 @@ func arrayProtoSlice(r *Realm, this Value, args []Value) (Value, error) {
 	return ObjectValue(a), nil
 }
 
+// maxConcatDenseLen caps the element count of the dense Array.prototype.concat
+// fast path (128M elements = 2 GiB of Values, matching maxBufferLength) so
+// concatenating many large dense arrays cannot request multi-GB upfront and
+// OOM-crash the process when MaxAllocBytes == 0.
+const (
+	maxConcatDenseLen = 1 << 27
+	concatDenseChunk  = 1 << 16
+)
+
 // arrayProtoConcat implements Array.prototype.concat: spreadable items
 // (arrays, or objects whose @@isConcatSpreadable says so) are spread with
 // holes preserved, everything else is appended as one element.
@@ -1170,6 +1179,9 @@ func arrayProtoConcat(r *Realm, this Value, args []Value) (Value, error) {
 	total, fast := int64(0), species == nil
 	clean := fast && r.spreadableProtosClean()
 	for i := -1; fast && i < len(args); i++ {
+		if err := interruptEvery(r, int64(i+1)); err != nil {
+			return Undefined(), err
+		}
 		e := ObjectValue(o)
 		if i >= 0 {
 			e = args[i]
@@ -1185,18 +1197,66 @@ func arrayProtoConcat(r *Realm, this Value, args []Value) (Value, error) {
 			total++
 		}
 	}
-	if fast && total <= math.MaxUint32 {
-		items, err := r.allocValuesCap(int(total))
-		if err != nil {
-			return Undefined(), err
+	if fast {
+		if total > maxSafeInteger {
+			return Undefined(), r.TypeError("Array length would surpass 2**53-1")
+		}
+		if total > maxConcatDenseLen {
+			return Undefined(), r.RangeError("Invalid array length")
+		}
+		if total <= concatDenseChunk {
+			items, err := r.allocValuesCap(int(total))
+			if err != nil {
+				return Undefined(), err
+			}
+			for i := -1; i < len(args); i++ {
+				e := ObjectValue(o)
+				if i >= 0 {
+					e = args[i]
+				}
+				if IsArray(e) {
+					items = append(items, e.AsObject().elements...)
+				} else {
+					items = append(items, e)
+				}
+			}
+			return ObjectValue(r.NewArrayFromSlice(items)), nil
+		}
+		// Large dense concat: when a budget is active, verify the exact total
+		// upfront before allocating; otherwise grow incrementally in chunks
+		// with interrupt checks rather than requesting a huge buffer at once.
+		var items []Value
+		if r.allocMax > 0 {
+			items, err = r.allocValuesCap(int(total))
+			if err != nil {
+				return Undefined(), err
+			}
+		} else {
+			if err := r.CheckInterrupt(); err != nil {
+				return Undefined(), err
+			}
+			items = make([]Value, 0, concatDenseChunk)
 		}
 		for i := -1; i < len(args); i++ {
+			if err := r.CheckInterrupt(); err != nil {
+				return Undefined(), err
+			}
 			e := ObjectValue(o)
 			if i >= 0 {
 				e = args[i]
 			}
 			if IsArray(e) {
-				items = append(items, e.AsObject().elements...)
+				src := e.AsObject().elements
+				for len(src) > 0 {
+					n := min(len(src), concatDenseChunk)
+					items = append(items, src[:n]...)
+					src = src[n:]
+					if len(src) > 0 {
+						if err := r.CheckInterrupt(); err != nil {
+							return Undefined(), err
+						}
+					}
+				}
 			} else {
 				items = append(items, e)
 			}

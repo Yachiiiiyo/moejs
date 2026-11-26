@@ -205,7 +205,7 @@ func TestRegExpEngineSelection(t *testing.T) {
 	}
 	for _, p := range exact {
 		_, c := compileForTest(t, p, "")
-		assert.NotNil(t, c.re, "/%s/ should run on RE2", p)
+		assert.True(t, c.exact, "/%s/ should run on RE2", p)
 		assert.Nil(t, c.bt.Load(), "/%s/ should not build a backtracking program", p)
 	}
 	inexact := []string{
@@ -214,7 +214,7 @@ func TestRegExpEngineSelection(t *testing.T) {
 	}
 	for _, p := range inexact {
 		_, c := compileForTest(t, p, "")
-		assert.Nil(t, c.re, "/%s/ should run on the backtracking VM", p)
+		assert.False(t, c.exact, "/%s/ should run on the backtracking VM", p)
 		assert.NotNil(t, c.bt.Load(), "/%s/ should have a backtracking program", p)
 	}
 }
@@ -235,17 +235,17 @@ func TestRegExpBacktrackSubjectFallback(t *testing.T) {
 	}
 	for _, c := range cases {
 		r, cr := compileForTest(t, c.pattern, c.flags)
-		require.NotNil(t, cr.re, "/%s/%s", c.pattern, c.flags)
+		require.True(t, cr.exact, "/%s/%s", c.pattern, c.flags)
 		var sub reSubject
-		r.initRegExpSubject(&sub, FromGoString(c.plain), cr)
+		r.initRE2Subject(&sub, FromGoString(c.plain), cr)
 		assert.False(t, cr.useBT(&sub), "/%s/%s on %q stays on RE2", c.pattern, c.flags, c.plain)
-		r.initRegExpSubject(&sub, FromGoString(c.special), cr)
+		r.initRE2Subject(&sub, FromGoString(c.special), cr)
 		assert.True(t, cr.useBT(&sub), "/%s/%s on %q runs on the VM", c.pattern, c.flags, c.special)
 	}
 	// Without m, i+u or u those characters change nothing.
 	r, cr := compileForTest(t, `^b`, "")
 	var sub reSubject
-	r.initRegExpSubject(&sub, FromGoString("a\rb"), cr)
+	r.initRE2Subject(&sub, FromGoString("a\rb"), cr)
 	assert.False(t, cr.useBT(&sub))
 }
 
@@ -253,7 +253,7 @@ func TestRegExpBacktrackSubjectFallback(t *testing.T) {
 // polls every btCheckInterval steps.
 func TestRegExpBacktrackInterrupt(t *testing.T) {
 	r, c := compileForTest(t, `(a+)+(?=$)`, "")
-	require.Nil(t, c.re)
+	require.False(t, c.exact)
 	subject := FromGoString(strings.Repeat("a", 30) + "b")
 	p, err := c.btProgram()
 	require.NoError(t, err)
@@ -295,7 +295,7 @@ func TestRegExpBacktrackProgramShared(t *testing.T) {
 	pattern := `(?<=shared-bt-)\w+(\1)`
 	_, c1 := compileForTest(t, pattern, "g")
 	_, c2 := compileForTest(t, pattern, "g")
-	require.Nil(t, c1.re)
+	require.False(t, c1.exact)
 	assert.Same(t, c1, c2)
 	p1, err := c1.btProgram()
 	require.NoError(t, err)
@@ -311,7 +311,7 @@ func TestRegExpBacktrackProgramFromKey(t *testing.T) {
 	pat := FromUTF16([]uint16{'(', '?', '<', '=', 0xD800, ')', 'x'})
 	c, err := r.compileRegExp(pat, regexpFlags{})
 	require.NoError(t, err)
-	require.Nil(t, c.re)
+	require.False(t, c.exact)
 	fresh := &compiledRegExp{flags: c.flags, key: c.key}
 	p, err := fresh.btProgram()
 	require.NoError(t, err)

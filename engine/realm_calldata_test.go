@@ -27,6 +27,7 @@ export function hook(x, inside) {
 	const names = () => x.list.map(m => m.name + x.model);
 	const m = /(中+)文/.exec(x.text);
 	if (RegExp.$1 !== m[1]) throw new Error("RegExp.$1");
+	if (!/(?:中){1,70}文/.test(x.text)) throw new Error("RE2 fallback");
 	inside();
 	return names().join() + "|" + m[1].length + "|" + x.meta.tag;
 }
@@ -75,6 +76,7 @@ func TestReleaseCallData(t *testing.T) {
 				require.True(t, slices.ContainsFunc(st.stack[st.sp:], func(v Value) bool { return v.ptr != nil }), "request %d: stale registers", i)
 				require.True(t, slices.ContainsFunc(st.frames[st.nframes:], func(fi frameInfo) bool { return fi.fn != nil }), "request %d: stale frames", i)
 				require.NotNil(t, r.regexps.subjects[0].s, "request %d: RegExp subject", i)
+				require.NotNil(t, r.regexps.nat, "request %d: RegExp native scratch", i)
 				require.NotNil(t, r.regexps.lastS, "request %d: RegExp statics' subject", i)
 				require.NotNil(t, r.lazy.statics, "request %d: RegExp statics' match", i)
 
@@ -95,6 +97,7 @@ func TestReleaseCallData(t *testing.T) {
 					assert.Nil(t, r.regexps.subjects[j].text, "RegExp working copy %d", j)
 				}
 				assert.Equal(t, int32(0), r.regexps.subjNext)
+				assert.Nil(t, r.regexps.nat, "RegExp native scratch")
 				assert.Nil(t, r.regexps.lastS, "RegExp statics' subject")
 				assert.Nil(t, r.regexps.lastC, "RegExp statics' program")
 				assert.Nil(t, r.lazy.statics, "RegExp statics' match")
@@ -123,7 +126,9 @@ func TestReleaseCallDataInsideCall(t *testing.T) {
 		stack, frames := slices.Clone(st.stack), slices.Clone(st.frames)
 		sp, nframes := st.sp, st.nframes
 		subject := r.regexps.subjects[0]
+		nat := r.regexps.nat
 		require.NotNil(t, subject.s)
+		require.NotNil(t, nat)
 
 		r.ReleaseCallData()
 		assert.Equal(t, len(maps), len(h.maps))
@@ -137,6 +142,7 @@ func TestReleaseCallDataInsideCall(t *testing.T) {
 		assert.True(t, slices.Equal(frames, st.frames), "frame records")
 		assert.Same(t, subject.s, r.regexps.subjects[0].s)
 		assert.Same(t, unsafe.SliceData(subject.text), unsafe.SliceData(r.regexps.subjects[0].text))
+		assert.Same(t, nat, r.regexps.nat)
 		return Undefined(), nil
 	}))
 	for i := range 3 {

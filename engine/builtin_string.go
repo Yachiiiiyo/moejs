@@ -118,15 +118,13 @@ func writeSlice(sb *StringBuilder, s *String, start, end int) {
 	if start >= end {
 		return
 	}
-	if s.kind == strRope {
-		s.flatten()
-	}
-	if s.kind == strASCII {
-		writeASCIIString(sb, s.s[start:end])
+	f := s.flatten()
+	if f.kind == strASCII {
+		writeASCIIString(sb, f.s[start:end])
 		return
 	}
 	sb.upgrade()
-	sb.u = append(sb.u, s.u[start:end]...)
+	sb.u = append(sb.u, f.u[start:end]...)
 }
 
 // writeASCIIString appends a Go string known to be ASCII.
@@ -187,21 +185,26 @@ func hasSubstringAt(s, sub *String, at int) bool {
 	if at < 0 || at+n > s.Len() {
 		return false
 	}
-	if s.kind == strRope {
-		s.flatten()
+	if n == 0 {
+		return true
 	}
-	if sub.kind == strRope {
-		sub.flatten()
-	}
-	if s.kind == strASCII && sub.kind == strASCII {
-		return s.s[at:at+n] == sub.s
-	}
-	for i := range n {
-		if s.At(at+i) != sub.At(i) {
+	sf, subf := s.flatten(), sub.flatten()
+	if sf.kind == strASCII {
+		if subf.kind == strUTF16 {
 			return false
 		}
+		return sf.s[at:at+n] == subf.s
 	}
-	return true
+	if subf.kind == strASCII {
+		u := sf.u[at : at+n]
+		for i := range n {
+			if u[i] != uint16(subf.s[i]) {
+				return false
+			}
+		}
+		return true
+	}
+	return slices.Equal(sf.u[at:at+n], subf.u)
 }
 
 // lastIndexOfString returns the last index <= start at which sub occurs in s.
@@ -211,21 +214,20 @@ func lastIndexOfString(s, sub *String, start int) int {
 	if start < 0 {
 		return -1
 	}
-	if s.kind == strRope {
-		s.flatten()
+	if m == 0 {
+		return start
 	}
-	if sub.kind == strRope {
-		sub.flatten()
+	sf, subf := s.flatten(), sub.flatten()
+	if sf.kind == strASCII && subf.kind == strASCII {
+		return strings.LastIndex(sf.s[:start+m], subf.s)
 	}
-	if s.kind == strASCII && sub.kind == strASCII {
-		return strings.LastIndex(s.s[:start+m], sub.s)
+	if sf.kind == strASCII && subf.kind == strUTF16 {
+		return -1
 	}
-	for i := start; i >= 0; i-- {
-		if hasSubstringAt(s, sub, i) {
-			return i
-		}
+	if subf.kind == strASCII {
+		return lastIndexUnitsASCII(sf.u[:start+m], subf.s)
 	}
-	return -1
+	return lastIndexUnits(sf.u[:start+m], subf.u)
 }
 
 // --- String constructor methods ---------------------------------------------------------
@@ -531,19 +533,17 @@ func stringProtoToUpperCase(r *Realm, this Value, args []Value) (Value, error) {
 // from the Unicode tables plus the unconditional special casings (U+0130)
 // and the Final_Sigma context rule.
 func stringToLower(r *Realm, s *String) (*String, error) {
-	if s.kind == strRope {
-		s.flatten()
-	}
-	if s.kind == strASCII {
+	f := s.flatten()
+	if f.kind == strASCII {
 		i := 0
-		for i < len(s.s) && (s.s[i] < 'A' || s.s[i] > 'Z') {
+		for i < len(f.s) && (f.s[i] < 'A' || f.s[i] > 'Z') {
 			i++
 		}
-		if i == len(s.s) {
+		if i == len(f.s) {
 			return s, nil
 		}
-		out, b := newASCIIBuf(len(s.s))
-		copy(b, s.s)
+		out, b := newASCIIBuf(len(f.s))
+		copy(b, f.s)
 		for ; i < len(b); i++ {
 			if c := b[i]; c >= 'A' && c <= 'Z' {
 				b[i] = c + 'a' - 'A'
@@ -551,7 +551,7 @@ func stringToLower(r *Realm, s *String) (*String, error) {
 		}
 		return out, nil
 	}
-	u := s.u
+	u := f.u
 	var sb StringBuilder
 	sb.Grow(len(u))
 	for i := 0; i < len(u); i++ {
@@ -589,19 +589,17 @@ func stringToLower(r *Realm, s *String) (*String, error) {
 // unconditional SpecialCasing expansions (ß -> SS, ligatures, Greek with
 // ypogegrammeni, ...).
 func stringToUpper(r *Realm, s *String) (*String, error) {
-	if s.kind == strRope {
-		s.flatten()
-	}
-	if s.kind == strASCII {
+	f := s.flatten()
+	if f.kind == strASCII {
 		i := 0
-		for i < len(s.s) && (s.s[i] < 'a' || s.s[i] > 'z') {
+		for i < len(f.s) && (f.s[i] < 'a' || f.s[i] > 'z') {
 			i++
 		}
-		if i == len(s.s) {
+		if i == len(f.s) {
 			return s, nil
 		}
-		out, b := newASCIIBuf(len(s.s))
-		copy(b, s.s)
+		out, b := newASCIIBuf(len(f.s))
+		copy(b, f.s)
 		for ; i < len(b); i++ {
 			if c := b[i]; c >= 'a' && c <= 'z' {
 				b[i] = c - ('a' - 'A')
@@ -609,7 +607,7 @@ func stringToUpper(r *Realm, s *String) (*String, error) {
 		}
 		return out, nil
 	}
-	u := s.u
+	u := f.u
 	var sb StringBuilder
 	sb.Grow(len(u) + 4)
 	for i := 0; i < len(u); i++ {
@@ -731,13 +729,11 @@ var specialUpperTable = map[rune]string{
 
 // trimString implements the TrimString abstract operation.
 func trimString(s *String, start, end bool) *String {
-	if s.kind == strRope {
-		s.flatten()
-	}
-	n := s.Len()
+	f := s.flatten()
+	n := f.Len()
 	a, b := 0, n
-	if s.kind == strASCII {
-		str := s.s
+	if f.kind == strASCII {
+		str := f.s
 		if start {
 			for a < b && isASCIIWhitespace(str[a]) {
 				a++
@@ -749,7 +745,7 @@ func trimString(s *String, start, end bool) *String {
 			}
 		}
 	} else {
-		u := s.u
+		u := f.u
 		if start {
 			for a < b && isJSWhitespace(u[a]) {
 				a++
@@ -761,7 +757,10 @@ func trimString(s *String, start, end bool) *String {
 			}
 		}
 	}
-	return s.Substring(a, b)
+	if a == 0 && b == n {
+		return s
+	}
+	return f.Substring(a, b)
 }
 
 func isASCIIWhitespace(c byte) bool { return c == ' ' || (c >= 0x09 && c <= 0x0D) }
@@ -840,29 +839,27 @@ func repeatString(r *Realm, s *String, count int) (*String, error) {
 	if count == 1 {
 		return s, nil
 	}
-	if s.kind == strRope {
-		s.flatten()
-	}
-	total := s.Len() * count
+	f := s.flatten()
+	total := f.Len() * count
 	cost := int64(total) + allocStringHdr
-	if s.kind == strUTF16 {
+	if f.kind == strUTF16 {
 		cost = int64(total)*2 + allocStringHdr
 	}
 	if err := r.charge(cost); err != nil {
 		return nil, err
 	}
 	if total <= 1<<16 {
-		if s.kind == strASCII {
-			return asciiString(strings.Repeat(s.s, count)), nil
+		if f.kind == strASCII {
+			return asciiString(strings.Repeat(f.s, count)), nil
 		}
-		return &String{u: slices.Repeat(s.u, count), n: int32(total), kind: strUTF16}, nil
+		return &String{u: slices.Repeat(f.u, count), n: int32(total), kind: strUTF16}, nil
 	}
-	chunk := max(1, (1<<16)/s.Len())
-	if s.kind == strASCII {
+	chunk := max(1, (1<<16)/f.Len())
+	if f.kind == strASCII {
 		b := make([]byte, 0, total)
 		for done := 0; done < count; done += chunk {
 			for range min(chunk, count-done) {
-				b = append(b, s.s...)
+				b = append(b, f.s...)
 			}
 			if err := r.CheckInterrupt(); err != nil {
 				return nil, err
@@ -873,7 +870,7 @@ func repeatString(r *Realm, s *String, count int) (*String, error) {
 	u := make([]uint16, 0, total)
 	for done := 0; done < count; done += chunk {
 		for range min(chunk, count-done) {
-			u = append(u, s.u...)
+			u = append(u, f.u...)
 		}
 		if err := r.CheckInterrupt(); err != nil {
 			return nil, err
@@ -921,7 +918,7 @@ func stringPad(r *Realm, this Value, args []Value, atStart bool) (Value, error) 
 		return Undefined(), r.invalidStringLength()
 	}
 	cost := maxLen + int64(allocStringHdr)
-	if s.kind == strUTF16 || filler.kind == strUTF16 {
+	if !s.IsASCII() || !filler.IsASCII() {
 		cost = maxLen*2 + int64(allocStringHdr)
 	}
 	if err = r.charge(cost); err != nil {
@@ -1122,14 +1119,9 @@ func stringProtoSplit(r *Realm, this Value, args []Value) (Value, error) {
 // splitByString splits s at every occurrence of the non-empty sep, checking
 // the interrupt flag every interruptStride pieces.
 func splitByString(r *Realm, s, sep *String, lim uint32) (*Object, error) {
-	if s.kind == strRope {
-		s.flatten()
-	}
-	if sep.kind == strRope {
-		sep.flatten()
-	}
-	if s.kind == strASCII && sep.kind == strASCII {
-		str, sp := s.s, sep.s
+	sf, sepf := s.flatten(), sep.flatten()
+	if sf.kind == strASCII && sepf.kind == strASCII {
+		str, sp := sf.s, sepf.s
 		count := strings.Count(str, sp) + 1
 		if uint32(count) > lim {
 			count = int(lim)

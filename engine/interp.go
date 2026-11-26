@@ -2,9 +2,11 @@ package engine
 
 import (
 	"errors"
+	"math"
 	"runtime"
 	"sync"
 	"unicode/utf8"
+	"unsafe"
 	"weak"
 
 	"github.com/Yachiiiiyo/moejs/bytecode"
@@ -374,8 +376,8 @@ func (r *Realm) enterFrame(fn *Object, fd *FunctionData, this Value, args []Valu
 	if top > len(st.stack) {
 		if r.allocMax <= 0 {
 			r.growStackFast(top)
-		} else {
-			r.growStackLimited(top)
+		} else if err := r.growStackLimited(top); err != nil {
+			return Undefined(), err
 		}
 	}
 	regs := st.stack[base:top:top]
@@ -419,9 +421,11 @@ func (r *Realm) enterFrame(fn *Object, fd *FunctionData, this Value, args []Valu
 	}
 	fi := st.nframes
 	if fi == len(st.frames) {
-		nf := make([]frameInfo, max(initialFrames, 2*len(st.frames)))
-		copy(nf, st.frames)
-		st.frames = nf
+		if r.allocMax <= 0 {
+			r.growFramesFast()
+		} else if err := r.growFramesLimited(); err != nil {
+			return Undefined(), err
+		}
 	}
 	st.frames[fi] = frameInfo{fn: fn, base: uint32(base)}
 	st.nframes = fi + 1
@@ -514,7 +518,7 @@ func (r *Realm) pushArgs(n int) []Value {
 		if r.allocMax <= 0 {
 			r.growStackFast(st.sp + n)
 		} else {
-			r.growStackLimited(st.sp + n)
+			r.growStackNote(st.sp + n)
 		}
 	}
 	args := st.stack[st.sp : st.sp+n : st.sp+n]
@@ -523,6 +527,29 @@ func (r *Realm) pushArgs(n int) []Value {
 }
 
 func (r *Realm) popArgs(n int) { r.interp.sp -= n }
+
+// SetMaxCallDepth sets the call frame limit before "Maximum call stack size
+// exceeded". Zero or a negative value restores the default (MaxCallDepth).
+func (r *Realm) SetMaxCallDepth(n int) {
+	if n <= 0 {
+		if r.lazy != nil {
+			r.lazy.maxCallDepth = 0
+		}
+		return
+	}
+	if n > math.MaxInt32 {
+		n = math.MaxInt32
+	}
+	r.lazyState().maxCallDepth = int32(n)
+}
+
+// callDepthLimit returns the realm's effective call frame limit.
+func (r *Realm) callDepthLimit() int32 {
+	if r.lazy != nil && r.lazy.maxCallDepth > 0 {
+		return r.lazy.maxCallDepth
+	}
+	return MaxCallDepth
+}
 
 // growStackFast enlarges the register stack to hold at least top registers.
 // It stays small enough to inline into the interpreter. Callers that may
@@ -539,22 +566,66 @@ func (r *Realm) growStackFast(top int) {
 	st.stack = ns
 }
 
-// growStackLimited is growStackFast for a realm with a budget. A refused
-// growth larger than 256 KiB is skipped. A smaller one still grows, so the
-// next back-edge can return the interrupt instead of panicking.
+// growStackLimited is growStackFast for a realm with a budget. It charges the
+// new backing array before allocating; when that exceeds the budget it skips
+// the allocation and returns the interrupt error.
 //
 //go:noinline
-func (r *Realm) growStackLimited(top int) {
+func (r *Realm) growStackLimited(top int) error {
 	st := &r.interp
 	n := max(initialStackSize, 2*len(st.stack))
 	for n < top {
 		n *= 2
 	}
-	extra := int64(n-len(st.stack)) * allocValue
-	if err := r.charge(extra + allocFrameBase); err != nil && extra > 256<<10 {
-		return
+	if err := r.charge(int64(n) * allocValue); err != nil {
+		return err
 	}
 	ns := make([]Value, n)
 	copy(ns, st.stack[:st.sp])
 	st.stack = ns
+	return nil
+}
+
+// growStackNote is growStackLimited for infallible pushArgs callers. When
+// charging the doubled backing array exceeds the budget, it publishes the
+// overrun interrupt and grows only to top so the caller never panics before
+// the next interrupt check stops execution.
+//
+//go:noinline
+func (r *Realm) growStackNote(top int) {
+	st := &r.interp
+	n := max(initialStackSize, 2*len(st.stack))
+	for n < top {
+		n *= 2
+	}
+	if err := r.charge(int64(n) * allocValue); err != nil {
+		n = top
+	}
+	ns := make([]Value, n)
+	copy(ns, st.stack[:st.sp])
+	st.stack = ns
+}
+
+// growFramesFast enlarges the interpreter frame table without budget checks.
+func (r *Realm) growFramesFast() {
+	st := &r.interp
+	nf := make([]frameInfo, max(initialFrames, 2*len(st.frames)))
+	copy(nf, st.frames)
+	st.frames = nf
+}
+
+// growFramesLimited charges the new frame table backing array before
+// allocating it.
+//
+//go:noinline
+func (r *Realm) growFramesLimited() error {
+	st := &r.interp
+	n := max(initialFrames, 2*len(st.frames))
+	if err := r.charge(int64(n) * int64(unsafe.Sizeof(frameInfo{}))); err != nil {
+		return err
+	}
+	nf := make([]frameInfo, n)
+	copy(nf, st.frames)
+	st.frames = nf
+	return nil
 }

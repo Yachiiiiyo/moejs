@@ -51,6 +51,19 @@ type Options struct {
 	// Exceeding it returns ErrResultTooLarge; the runtime is not interrupted.
 	// Zero means no bound.
 	MaxResultBytes int64
+	// MaxResultNodes bounds the number of exported nodes (values, objects,
+	// arrays, primitives) produced by one ToGo, Unmarshal, ToGoInto or
+	// AppendJSON call. Exceeding it returns ErrResultTooLarge; the runtime is
+	// not interrupted. Zero means no bound.
+	MaxResultNodes int64
+	// MaxLiveBytes is the live heap threshold checked by CheckLiveLimit
+	// (typically right after ReleaseCallData before returning a pooled runtime
+	// to its pool). Zero or negative means no limit.
+	MaxLiveBytes int64
+	// MaxCallDepth overrides the default call frame limit (engine.MaxCallDepth,
+	// 512) before "Maximum call stack size exceeded". Zero or negative uses the
+	// default.
+	MaxCallDepth int
 }
 
 // Runtime is one JavaScript global environment with at most one loaded
@@ -100,6 +113,9 @@ func NewRuntime(opts Options) *Runtime {
 			MaxDynamicSource:   opts.MaxDynamicSource,
 			DisableDynamicCode: opts.DisableDynamicCode,
 			MaxResultBytes:     opts.MaxResultBytes,
+			MaxResultNodes:     opts.MaxResultNodes,
+			MaxLiveBytes:       opts.MaxLiveBytes,
+			MaxCallDepth:       opts.MaxCallDepth,
 		}),
 		maxAlloc: maxAlloc,
 	}
@@ -125,6 +141,31 @@ func (rt *Runtime) SetMaxAllocBytes(n int64) {
 // outermost entry (Call, Load, RunScript, Get, ToGo, ToGoInto, Unmarshal,
 // AppendJSON, Has, ParseJSON or FromGo).
 func (rt *Runtime) AllocatedBytes() int64 { return rt.realm.AllocatedBytes() }
+
+// MeasureLive walks the live JS graph reachable from the runtime's roots
+// (including the loaded module's top-level environment, globals, module graph,
+// pending jobs, and active frames) and returns a conservative byte estimate.
+// It updates Stats().LiveBytes.
+func (rt *Runtime) MeasureLive() int64 {
+	return rt.realm.MeasureLiveWith(rt.env, rt.argStack...)
+}
+
+// CheckLiveLimit checks the runtime's live JS heap against Options.MaxLiveBytes
+// (typically called right after ReleaseCallData before returning a pooled
+// runtime to its pool). When MaxLiveBytes > 0, it runs MeasureLive (updating
+// Stats().LiveBytes) and returns a *LiveLimitError matching ErrLiveLimit if
+// Live > Limit. Returns nil when MaxLiveBytes <= 0 or within limit.
+func (rt *Runtime) CheckLiveLimit() error {
+	return rt.realm.CheckLiveLimitWith(rt.env, rt.argStack...)
+}
+
+// SetMaxLiveBytes updates the threshold checked by CheckLiveLimit. Zero or a
+// negative value disables the limit.
+func (rt *Runtime) SetMaxLiveBytes(n int64) { rt.realm.SetMaxLiveBytes(n) }
+
+// Stats returns a telemetry snapshot of the runtime's resource usage and
+// cumulative counters.
+func (rt *Runtime) Stats() Stats { return rt.realm.Stats() }
 
 // beginAlloc starts the allocation budget of one outermost entry. A nested
 // Call, Load or RunScript keeps the caller's counter and limit.

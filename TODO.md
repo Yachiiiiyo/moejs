@@ -78,10 +78,6 @@ These run, with a result that differs from the specification:
 
 ## Host API
 
-- `ParseJSON` straight from the bytes (it copies them into a string first)
+- `ParseJSON` straight from bytes without copying (`ParseJSONString` parses directly from a Go `string`)
 - Source maps
-- The allocation budget is an estimate of bytes allocated during one call,
-  not a cap on the live heap: it ignores what the GC frees, and
-  `MaxResultBytes` is a separate bound on one host export. A stack-depth
-  limit and a CPU-time limit are still open. `AppendJSON` can still reserve
-  its buffer from the previous output's length when no budget is set.
+- The allocation budget (`MaxAllocBytes`) is an estimate of bytes allocated during one call, paired with `MaxLiveBytes`/`MeasureLive` for cross-call live-heap checks on pooled runtimes, `MaxResultBytes`/`MaxResultNodes` for host exports, and configurable `MaxCallDepth`. A built-in CPU-time limit is still open (cooperative timeouts use `Runtime.RunContext` / `Interrupt`). `AppendJSON` can still reserve its buffer from the previous output's length when no budget is set.

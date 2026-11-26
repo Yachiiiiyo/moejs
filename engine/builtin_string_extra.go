@@ -130,7 +130,7 @@ func stringProtoToWellFormed(r *Realm, this Value, args []Value) (Value, error) 
 	if s.IsWellFormed() {
 		return StringValue(s), nil
 	}
-	u := append([]uint16(nil), s.u...)
+	u := append([]uint16(nil), s.UTF16()...)
 	for i := 0; i < len(u); i++ {
 		c := u[i]
 		switch {

@@ -66,6 +66,7 @@ func (r *Realm) ReleaseCallData() {
 		rs.subjNext = 0
 		clear(rs.subjects[:])
 		rs.lastS, rs.lastC = nil, nil
+		rs.nat = nil
 	}
 	if lz := r.lazy; lz != nil {
 		lz.statics = nil

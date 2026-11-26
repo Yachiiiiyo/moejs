@@ -84,6 +84,27 @@ func (v Value) IsArrayIndex() (uint32, bool) {
 	return u, true
 }
 
+// Uint8ArrayBytes returns the viewed byte slice without copying when v is a
+// non-detached, in-bounds Uint8Array. For any other value (including other
+// TypedArray kinds, ArrayBuffer, DataView, or detached/out-of-bounds views),
+// ok is false.
+func (v Value) Uint8ArrayBytes() ([]byte, bool) {
+	if !v.IsObject() {
+		return nil, false
+	}
+	return v.AsObject().Uint8ArrayBytes()
+}
+
+// BytesView returns the viewed byte slice without copying when v is a
+// non-detached, in-bounds TypedArray, DataView, ArrayBuffer or
+// SharedArrayBuffer.
+func (v Value) BytesView() ([]byte, bool) {
+	if !v.IsObject() {
+		return nil, false
+	}
+	return v.AsObject().BytesView()
+}
+
 // String returns a debugging representation. It never throws and never
 // invokes user code; use Realm.ToString for JavaScript semantics. A BigInt
 // of more than 6400 bits reads "<a very large BigInt>" (see

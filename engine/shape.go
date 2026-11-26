@@ -42,6 +42,13 @@ const (
 	// maxShapeProps is the named-property count above which an object
 	// switches to dictionary mode.
 	maxShapeProps = 64
+	// maxKeepShapeProps is the named-property count above which a KeepShape
+	// object (such as the global object) switches to dictionary mode.
+	maxKeepShapeProps = 512
+	// maxKeepShapeDeleteProps is the property count up to which deleting an
+	// interior property of a KeepShape object compacts the shape and slots
+	// instead of switching to dictionary mode.
+	maxKeepShapeDeleteProps = 256
 	// shapeSmallTransitions is the transition count kept in a slice before a
 	// Shape switches to a map.
 	shapeSmallTransitions = 4
@@ -704,6 +711,19 @@ func (s *Shape) mapAttrs(r *Realm, fn func(attrs uint8) uint8) *Shape {
 func (s *Shape) rebase(r *Realm, root *Shape) *Shape {
 	n := root
 	for _, p := range s.Props() {
+		n = n.addProperty(r, p.key, p.attrs)
+	}
+	return n
+}
+
+// removeSlot returns a shape with the same prototype and property order as s,
+// omitting the property at slot. props must be s.Props().
+func (s *Shape) removeSlot(r *Realm, props []shapeProp, slot uint32) *Shape {
+	n := s
+	for range s.count - slot {
+		n = n.parent
+	}
+	for _, p := range props[slot+1:] {
 		n = n.addProperty(r, p.key, p.attrs)
 	}
 	return n

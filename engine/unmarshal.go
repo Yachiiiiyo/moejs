@@ -81,7 +81,7 @@ func (r *Realm) Unmarshal(v Value, target any) (complete bool, err error) {
 	// fail or run code, and a walk that stops (a value the target's type
 	// rejects) leaves the round trip to write every part again.
 	r.resetResult()
-	d := jsonDecoder{r: r, left: 4096, copyHosts: jsonTypeOf(rv.Type()).holdsAny}
+	d := jsonDecoder{r: r, left: 4096, maxNodes: r.resultMaxNodes(), copyHosts: jsonTypeOf(rv.Type()).holdsAny}
 	// plain checks the bound before each container; the leaves after the
 	// last one count here.
 	if !d.plain(v, 0) || !d.within(0) {
@@ -118,7 +118,7 @@ func (r *Realm) ToGoInto(v Value, target any) (complete bool) {
 		return false
 	}
 	r.resetResult()
-	d := jsonDecoder{r: r, left: 4096, togo: true, copyHosts: jsonTypeOf(rv.Type()).holdsAny}
+	d := jsonDecoder{r: r, left: 4096, maxNodes: r.resultMaxNodes(), togo: true, copyHosts: jsonTypeOf(rv.Type()).holdsAny}
 	if !d.plain(v, 0) || !d.within(0) {
 		return false
 	}
@@ -138,6 +138,9 @@ type jsonDecoder struct {
 	// what plain has checked: past the string length limit AppendJSON
 	// fails, so plain stops there (within) and the round trip decides.
 	size int64
+	// nodes and maxNodes enforce RealmOptions.MaxResultNodes during plain.
+	nodes    int64
+	maxNodes int64
 	// copyHosts: the target is likely to hold a host placeholder in an
 	// empty interface (jsonHoldsAny), so plain checks a placeholder by the
 	// copy hostCopy makes of it, and keeps the copies, in the order it
@@ -588,9 +591,13 @@ func (d *jsonDecoder) plain(v Value, depth int) bool {
 		return false
 	}
 	k, ok := d.kind(v)
-	switch {
-	case !ok:
+	if !ok {
 		return false
+	}
+	if k != jkHost && !d.addNodes(1) {
+		return false
+	}
+	switch {
 	case k == jkObject:
 		if !d.within(2) {
 			return false
@@ -604,7 +611,7 @@ func (d *jsonDecoder) plain(v Value, depth int) bool {
 		if int(a.internal.(*ArrayData).length) != len(a.elements) || a.dict != nil && len(a.dict.sparse) != 0 {
 			return false
 		}
-		if !d.within(2 + int64(len(a.elements))) {
+		if !d.checkNodesAhead(int64(len(a.elements))) || !d.within(2+int64(len(a.elements))) {
 			return false
 		}
 		for _, e := range a.elements {
@@ -622,6 +629,34 @@ func (d *jsonDecoder) plain(v Value, depth int) bool {
 		return ok
 	default:
 		d.size += jsonScalarMax
+	}
+	return true
+}
+
+func (d *jsonDecoder) addNodes(n int64) bool {
+	if d.maxNodes <= 0 || n <= 0 {
+		return true
+	}
+	d.nodes += n
+	if d.nodes < 0 || d.nodes > d.maxNodes {
+		if d.nodes < 0 {
+			d.nodes = math.MaxInt64
+		}
+		d.r.lazy.resultUsedNodes = d.nodes
+		d.err = ErrResultTooLarge
+		return false
+	}
+	return true
+}
+
+func (d *jsonDecoder) checkNodesAhead(extra int64) bool {
+	if d.maxNodes <= 0 || extra <= 0 {
+		return true
+	}
+	if extra > d.maxNodes-d.nodes {
+		d.r.lazy.resultUsedNodes = d.maxNodes + 1
+		d.err = ErrResultTooLarge
+		return false
 	}
 	return true
 }
@@ -866,12 +901,18 @@ func (d *jsonDecoder) hostCopy(v any, depth int) (any, bool) {
 	}
 	switch x := v.(type) {
 	case string:
+		if !d.addNodes(1) {
+			return nil, false
+		}
 		d.size += jsonGoQuotedMax(x)
 		if len(x) >= 4096 && !d.tick(len(x)>>12-1) { // a node per 4096 bytes (tick)
 			return nil, false
 		}
 		return x, utf8.ValidString(x)
 	case float64:
+		if !d.addNodes(1) {
+			return nil, false
+		}
 		d.size += jsonScalarMax
 		if math.IsNaN(x) || math.IsInf(x, 0) {
 			return nil, !d.togo // json.Marshal fails on it
@@ -881,6 +922,9 @@ func (d *jsonDecoder) hostCopy(v any, depth int) (any, bool) {
 		}
 		return x + 0, true
 	case float32:
+		if !d.addNodes(1) {
+			return nil, false
+		}
 		d.size += jsonScalarMax
 		f := float64(x)
 		if math.IsNaN(f) || math.IsInf(f, 0) {
@@ -895,23 +939,35 @@ func (d *jsonDecoder) hostCopy(v any, depth int) (any, bool) {
 		}
 		return f + 0, true
 	case bool:
+		if !d.addNodes(1) {
+			return nil, false
+		}
 		d.size += jsonScalarMax
 		return x, true
 	case nil:
+		if !d.addNodes(1) {
+			return nil, false
+		}
 		d.size += jsonScalarMax
 		return nil, true
 	case map[string]any:
 		if x == nil {
+			if !d.addNodes(1) {
+				return nil, false
+			}
 			d.size += 4
 			return nil, true
 		}
 		return jsonHostMap(d, x, depth, func(e any) (any, bool) { return d.hostCopy(e, depth+1) })
 	case []any:
 		if x == nil && d.togo {
+			if !d.addNodes(1) {
+				return nil, false
+			}
 			d.size += 4
 			return nil, true // json.Marshal writes null
 		}
-		if !d.open(len(x), 2+int64(len(x))) {
+		if !d.addNodes(1) || !d.checkNodesAhead(int64(len(x))) || !d.open(len(x), 2+int64(len(x))) {
 			return nil, false
 		}
 		out := make([]any, len(x))
@@ -924,10 +980,16 @@ func (d *jsonDecoder) hostCopy(v any, depth int) (any, bool) {
 		return out, true
 	case map[string]string:
 		if x == nil {
+			if !d.addNodes(1) {
+				return nil, false
+			}
 			d.size += 4
 			return nil, true
 		}
 		return jsonHostMap(d, x, depth, func(s string) (any, bool) {
+			if !d.addNodes(1) {
+				return nil, false
+			}
 			d.size += jsonGoQuotedMax(s)
 			if len(s) >= 4096 && !d.tick(len(s)>>12-1) {
 				return nil, false
@@ -938,16 +1000,22 @@ func (d *jsonDecoder) hostCopy(v any, depth int) (any, bool) {
 		return d.hostStrings(x)
 	case map[string][]string:
 		if x == nil {
+			if !d.addNodes(1) {
+				return nil, false
+			}
 			d.size += 4
 			return nil, true
 		}
 		return jsonHostMap(d, x, depth, d.hostStrings)
 	case []map[string]any:
 		if x == nil && d.togo {
+			if !d.addNodes(1) {
+				return nil, false
+			}
 			d.size += 4
 			return nil, true
 		}
-		if !d.open(len(x), 2+int64(len(x))) {
+		if !d.addNodes(1) || !d.checkNodesAhead(int64(len(x))) || !d.open(len(x), 2+int64(len(x))) {
 			return nil, false
 		}
 		out := make([]any, len(x))
@@ -959,6 +1027,9 @@ func (d *jsonDecoder) hostCopy(v any, depth int) (any, bool) {
 		}
 		return out, true
 	case int, int64, int32, int16, int8, uint, uint64, uint32, uint16, uint8:
+		if !d.addNodes(1) {
+			return nil, false
+		}
 		d.size += jsonScalarMax
 		n, _, _ := scalarFromGo(x)
 		return n.AsNumber(), true
@@ -977,26 +1048,35 @@ func (d *jsonDecoder) hostPlain(v any, depth int) bool {
 	}
 	switch x := v.(type) {
 	case string:
+		if !d.addNodes(1) {
+			return false
+		}
 		d.size += jsonGoQuotedMax(x)
 	case float64:
+		if !d.addNodes(1) {
+			return false
+		}
 		d.size += jsonScalarMax
 		if d.togo && (math.IsNaN(x) || math.IsInf(x, 0)) {
 			return false // json.Marshal fails on it
 		}
 	case bool, nil, int, int64, uint64:
+		if !d.addNodes(1) {
+			return false
+		}
 		d.size += jsonScalarMax
 	case []string:
 		return d.stringsPlain(x)
 	case map[string]string:
 		// Four bytes for the braces, or for null when the map is nil.
-		if !d.open(len(x), 4) {
+		if !d.addNodes(1+int64(len(x))) || !d.open(len(x), 4) {
 			return false
 		}
 		for k, s := range x {
 			d.size += jsonGoQuotedMax(k) + 2 + jsonGoQuotedMax(s)
 		}
 	case map[string][]string:
-		if !d.open(len(x), 4) {
+		if !d.addNodes(1) || !d.checkNodesAhead(int64(len(x))) || !d.open(len(x), 4) {
 			return false
 		}
 		for k, list := range x {
@@ -1005,7 +1085,7 @@ func (d *jsonDecoder) hostPlain(v any, depth int) bool {
 			}
 		}
 	case map[string]any:
-		if !d.open(len(x), 4) {
+		if !d.addNodes(1) || !d.checkNodesAhead(int64(len(x))) || !d.open(len(x), 4) {
 			return false
 		}
 		for k, e := range x {
@@ -1014,7 +1094,7 @@ func (d *jsonDecoder) hostPlain(v any, depth int) bool {
 			}
 		}
 	case []any:
-		if !d.open(len(x), 2+int64(len(x))) {
+		if !d.addNodes(1) || !d.checkNodesAhead(int64(len(x))) || !d.open(len(x), 2+int64(len(x))) {
 			return false
 		}
 		for _, e := range x {
@@ -1023,7 +1103,7 @@ func (d *jsonDecoder) hostPlain(v any, depth int) bool {
 			}
 		}
 	case []map[string]any:
-		if !d.open(len(x), 2+int64(len(x))) {
+		if !d.addNodes(1) || !d.checkNodesAhead(int64(len(x))) || !d.open(len(x), 2+int64(len(x))) {
 			return false
 		}
 		for _, m := range x {
@@ -1039,7 +1119,7 @@ func (d *jsonDecoder) hostPlain(v any, depth int) bool {
 
 // jsonHostMap copies m for hostCopy, its values converted by conv.
 func jsonHostMap[V any](d *jsonDecoder, m map[string]V, depth int, conv func(V) (any, bool)) (any, bool) {
-	if depth+1 >= jsonScanDepth || !d.open(len(m), 4) {
+	if depth+1 >= jsonScanDepth || !d.addNodes(1) || !d.checkNodesAhead(int64(len(m))) || !d.open(len(m), 4) {
 		return nil, false
 	}
 	out := make(map[string]any, len(m))
@@ -1060,10 +1140,13 @@ func jsonHostMap[V any](d *jsonDecoder, m map[string]V, depth int, conv func(V) 
 // hostStrings copies a []string for hostCopy.
 func (d *jsonDecoder) hostStrings(list []string) (any, bool) {
 	if list == nil && d.togo {
+		if !d.addNodes(1) {
+			return nil, false
+		}
 		d.size += 4
 		return nil, true // json.Marshal writes null
 	}
-	if !d.open(len(list), 2+int64(len(list))) {
+	if !d.addNodes(1+int64(len(list))) || !d.open(len(list), 2+int64(len(list))) {
 		return nil, false
 	}
 	out := make([]any, len(list))
@@ -1082,7 +1165,7 @@ func (d *jsonDecoder) hostStrings(list []string) (any, bool) {
 
 // stringsPlain counts a []string for hostPlain.
 func (d *jsonDecoder) stringsPlain(list []string) bool {
-	if !d.open(len(list), 2+int64(len(list))) {
+	if !d.addNodes(1+int64(len(list))) || !d.open(len(list), 2+int64(len(list))) {
 		return false
 	}
 	for _, s := range list {

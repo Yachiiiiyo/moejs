@@ -867,6 +867,92 @@ func typedArrayFrom(r *Realm, this Value, args []Value) (Value, error) {
 	return ObjectValue(o), nil
 }
 
+// NewUint8Array creates a native Uint8Array backed by a new fixed-length
+// ArrayBuffer wrapping b without copying: JavaScript reads and writes b
+// directly, and nothing is written past len(b). A nil slice produces a valid
+// 0-length Uint8Array. When an allocation budget is active, the wrapper
+// objects and exposed byte length are charged via chargeNote.
+func (r *Realm) NewUint8Array(b []byte) *Object {
+	if b == nil {
+		b = []byte{}
+	} else {
+		b = b[:len(b):len(b)]
+	}
+	r.chargeNote(2*allocObjectBase + allocBufferBase + int64(len(b)))
+	bi := r.binaryIntr()
+	buf := r.newBufferObject(bi.ArrayBufferPrototype, ClassArrayBuffer, b, -1)
+	return r.newTypedArrayObject(bi.typedArrayPrototypes[elemUint8], elemUint8, buf, 0, len(b))
+}
+
+// Uint8ArrayBytes returns the viewed byte slice without copying when o is a
+// non-detached, in-bounds Uint8Array (not Uint8ClampedArray or any other
+// TypedArray/ArrayBuffer/DataView). A valid 0-length Uint8Array returns a
+// non-nil empty slice and true.
+func (o *Object) Uint8ArrayBytes() ([]byte, bool) {
+	if o == nil || o.class != ClassTypedArray {
+		return nil, false
+	}
+	ta, ok := o.internal.(*typedArray)
+	if !ok || ta.kind != elemUint8 {
+		return nil, false
+	}
+	n := ta.length()
+	if n < 0 {
+		return nil, false
+	}
+	b := ta.bytes(0, n)
+	if b == nil {
+		return []byte{}, true
+	}
+	return b[:len(b):len(b)], true
+}
+
+// BytesView returns the viewed byte slice without copying when o is a
+// non-detached, in-bounds TypedArray, DataView, ArrayBuffer or
+// SharedArrayBuffer. A valid 0-length view or buffer returns a non-nil empty
+// slice and true.
+func (o *Object) BytesView() ([]byte, bool) {
+	if o == nil {
+		return nil, false
+	}
+	switch o.class {
+	case ClassTypedArray:
+		ta, ok := o.internal.(*typedArray)
+		if !ok {
+			return nil, false
+		}
+		n := ta.length()
+		if n < 0 {
+			return nil, false
+		}
+		b := ta.bytes(0, n)
+		if b == nil {
+			return []byte{}, true
+		}
+		return b[:len(b):len(b)], true
+	case ClassDataView:
+		dv, ok := o.internal.(*dataView)
+		if !ok || dv.byteLength() < 0 {
+			return nil, false
+		}
+		b := dv.bytes()
+		if b == nil {
+			return []byte{}, true
+		}
+		return b, true
+	case ClassArrayBuffer, ClassSharedArrayBuffer:
+		ab, ok := o.internal.(*arrayBuffer)
+		if !ok || ab.detached {
+			return nil, false
+		}
+		if ab.data == nil {
+			return []byte{}, true
+		}
+		return ab.data[:len(ab.data):len(ab.data)], true
+	}
+	return nil, false
+}
+
 // typedArrayOf implements %TypedArray%.of(...items).
 func typedArrayOf(r *Realm, this Value, args []Value) (Value, error) {
 	if !IsConstructor(this) {

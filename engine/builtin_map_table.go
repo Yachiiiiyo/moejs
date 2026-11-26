@@ -104,12 +104,11 @@ func collHash(v Value) uint32 {
 	var h uint64
 	switch {
 	case v.IsString():
-		s := v.AsString()
-		s.flatten()
-		if s.kind == strASCII {
-			h = maphash.String(collSeed, s.s)
+		f := v.AsString().flatten()
+		if f.kind == strASCII {
+			h = maphash.String(collSeed, f.s)
 		} else {
-			h = maphash.Bytes(collSeed, utf16Bytes(s.u))
+			h = maphash.Bytes(collSeed, utf16Bytes(f.u))
 		}
 	case v.IsBigInt():
 		b := &v.AsBigInt().v

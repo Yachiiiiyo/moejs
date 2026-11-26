@@ -87,10 +87,14 @@ func (js *jsonStringifier) hostNode(o *Object) (bool, error) {
 	if o.shape.key != hostSentinelKey || js.replacerFn.IsObject() || js.hasList || js.gap != nil || !js.r.protosLackToJSON(&js.plainEpoch) {
 		return false, nil
 	}
-	mark := js.sb.Len()
+	mark, workMark := js.sb.Len(), js.work
+	if js.work > 0 {
+		js.work-- // write already ticked for o; hostValue ticks for it again
+	}
 	ok, err := js.hostValue(hostHeapOf(o.shape), o.hostSrc(), len(js.stack))
 	if !ok && err == nil {
 		js.sb.truncate(mark)
+		js.work = workMark
 	}
 	return ok, err
 }
@@ -114,6 +118,11 @@ func (js *jsonStringifier) hostValue(h *hostHeap, v any, depth int) (ok bool, er
 	case []any:
 		if depth >= jsonScanDepth {
 			return false, nil
+		}
+		if js.raw {
+			if err := js.r.checkResultNodesAhead(int64(len(x))); err != nil {
+				return false, err
+			}
 		}
 		js.sb.WriteASCII('[')
 		for i, e := range x {
@@ -155,6 +164,11 @@ func (js *jsonStringifier) hostValue(h *hostHeap, v any, depth int) (ok bool, er
 	case []map[string]any:
 		if depth >= jsonScanDepth {
 			return false, nil
+		}
+		if js.raw {
+			if err := js.r.checkResultNodesAhead(int64(len(x))); err != nil {
+				return false, err
+			}
 		}
 		js.sb.WriteASCII('[')
 		for i, m := range x {
@@ -201,6 +215,11 @@ func hostStringList(js *jsonStringifier, _ *hostHeap, list []string, depth int) 
 }
 
 func hostStrings(js *jsonStringifier, list []string) (bool, error) {
+	if js.raw {
+		if err := js.r.checkResultNodesAhead(int64(len(list))); err != nil {
+			return false, err
+		}
+	}
 	js.sb.WriteASCII('[')
 	for i, s := range list {
 		if i > 0 {
@@ -233,6 +252,11 @@ func hostMap[V any](js *jsonStringifier, h *hostHeap, m map[string]V, depth int,
 	if len(m) == 0 {
 		js.sb.writeASCIIBytes("{}")
 		return true, nil
+	}
+	if js.raw {
+		if err := js.r.checkResultNodesAhead(int64(len(m))); err != nil {
+			return false, err
+		}
 	}
 	base := len(*scratch)
 	pairs := *scratch

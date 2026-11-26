@@ -165,13 +165,17 @@ type jsonStack struct {
 const jsonStackMax = 256
 
 func (p *jsonParser) parse(text *String) (Value, error) {
-	if text.kind == strRope {
-		text.flatten()
-	}
 	if text.kind == strASCII {
 		return p.parseText(text.s)
 	}
-	return p.parseText(wtf8FromUTF16(text.u))
+	if text.kind == strLazy && (text.lazyFlags&lazyValidUTF8 != 0 || text.lazyFlags&lazySrcMask == lazySrcWTF8) {
+		return p.parseText(text.s)
+	}
+	f := text.flatten()
+	if f.kind == strASCII {
+		return p.parseText(f.s)
+	}
+	return p.parseText(wtf8FromUTF16(f.u))
 }
 
 // parseText parses src, ASCII or WTF-8; the strings of the result may alias
@@ -383,7 +387,9 @@ func (p *jsonParser) requireDigits() error {
 }
 
 // str parses a string literal (p.pos at the opening quote). jsonScan stops
-// at bytes >= 0x80 until it meets the first.
+// at bytes >= 0x80 until it meets the first. Non-ASCII literals and literals
+// with escapes are validated and kept as strLazy sharing p.src, charging
+// MaxAllocBytes upfront for their decoded storage size.
 func (p *jsonParser) str() (*String, error) {
 	start := p.pos + 1
 	src := p.src
@@ -395,9 +401,9 @@ func (p *jsonParser) str() (*String, error) {
 			if high != 0 {
 				return p.plain(src[start:i]), nil
 			}
-			return FromUTF16(appendWTF8Units(nil, src[start:i])), nil
+			return p.lazyPlainWTF8(src[start:i])
 		case c == '\\':
-			return p.strSlow(start, i)
+			return p.strSlow(start, i, high != 0)
 		case c < 0x20:
 			p.pos = i
 			return nil, p.r.SyntaxError("Bad control character in string literal in JSON at position %d", i)
@@ -408,26 +414,68 @@ func (p *jsonParser) str() (*String, error) {
 	return nil, p.r.SyntaxError("Unterminated string in JSON at position %d", len(src))
 }
 
-// strSlow continues a string literal from the first escape at i.
-func (p *jsonParser) strSlow(start, i int) (*String, error) {
-	src := p.src
-	var sb StringBuilder
-	var units []uint16 // scratch for the runs that are not ASCII
-	if err := p.r.charge(int64(len(src)-start) + allocStringHdr); err != nil {
-		return nil, err
+// lazyPlainWTF8 builds a strLazy for a validated non-ASCII JSON string
+// literal with no escapes, charging decoded UTF-16 storage upfront when a
+// budget is active.
+func (p *jsonParser) lazyPlainWTF8(lit string) (*String, error) {
+	n, hasLone := countWTF8Units(lit)
+	if p.r.allocMax > 0 {
+		if err := p.r.charge(int64(n)*2 + allocStringHdr); err != nil {
+			return nil, err
+		}
 	}
-	sb.Grow(i - start + 16)
+	flags := lazySrcUTF8 | lazyValidUTF8 | lazyJSONPlain
+	if hasLone {
+		flags = lazySrcWTF8
+	}
+	return &String{s: lit, n: int32(n), kind: strLazy, lazyFlags: flags}, nil
+}
+
+// strSlow validates a JSON string literal from the first escape at i and
+// builds a strLazy over p.src[start:end] with pre-counted UTF-16 length and
+// upfront MaxAllocBytes accounting.
+func (p *jsonParser) strSlow(start, i int, allASCII bool) (*String, error) {
+	src := p.src
 	run := start
+	n := 0
+	if allASCII {
+		n = i - start
+		run = i
+	}
+	var steps int64
 	for i < len(src) {
 		c := src[i]
 		if c < 0x20 {
 			p.pos = i
 			return nil, p.r.SyntaxError("Bad control character in string literal in JSON at position %d", i)
 		}
-		units = writeWTF8Run(&sb, src[run:i], units)
+		if i > run {
+			seg := src[run:i]
+			if isASCII(seg) {
+				n += len(seg)
+			} else {
+				allASCII = false
+				rn, _ := countWTF8Units(seg)
+				n += rn
+			}
+		}
 		if c == '"' {
 			p.pos = i + 1
-			return sb.String(), nil
+			if n == 0 {
+				return emptyString, nil
+			}
+			cost := int64(n) + allocStringHdr
+			if !allASCII {
+				cost = int64(n)*2 + allocStringHdr
+			}
+			if err := p.r.charge(cost); err != nil {
+				return nil, err
+			}
+			flags := lazySrcJSON
+			if allASCII {
+				flags |= lazyASCII
+			}
+			return &String{s: src[start:i], n: int32(n), kind: strLazy, lazyFlags: flags}, nil
 		}
 		i++ // the backslash
 		if i >= len(src) {
@@ -435,22 +483,8 @@ func (p *jsonParser) strSlow(start, i int) (*String, error) {
 			return nil, p.unexpected()
 		}
 		switch src[i] {
-		case '"':
-			sb.WriteASCII('"')
-		case '\\':
-			sb.WriteASCII('\\')
-		case '/':
-			sb.WriteASCII('/')
-		case 'b':
-			sb.WriteASCII('\b')
-		case 'f':
-			sb.WriteASCII('\f')
-		case 'n':
-			sb.WriteASCII('\n')
-		case 'r':
-			sb.WriteASCII('\r')
-		case 't':
-			sb.WriteASCII('\t')
+		case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+			n++
 		case 'u':
 			if i+4 >= len(src) {
 				p.pos = len(src)
@@ -465,29 +499,24 @@ func (p *jsonParser) strSlow(start, i int) (*String, error) {
 				}
 				v = v<<4 | uint16(d)
 			}
-			sb.WriteUnit(v)
+			if v >= 0x80 {
+				allASCII = false
+			}
+			n++
 			i += 4
 		default:
 			p.pos = i
 			return nil, p.r.SyntaxError("Bad escaped character in JSON at position %d", i)
+		}
+		steps++
+		if err := interruptEvery(p.r, steps); err != nil {
+			return nil, err
 		}
 		run = i + 1
 		i = jsonScan(src, run, 0)
 	}
 	p.pos = len(src)
 	return nil, p.r.SyntaxError("Unterminated string in JSON at position %d", len(src))
-}
-
-// writeWTF8Run appends the WTF-8 run s to sb, decoding it through scratch
-// when it is not ASCII; it returns scratch for the next run.
-func writeWTF8Run(sb *StringBuilder, s string, scratch []uint16) []uint16 {
-	if isASCII(s) {
-		sb.writeASCIIBytes(s)
-		return scratch
-	}
-	scratch = appendWTF8Units(scratch[:0], s)
-	sb.WriteUTF16(scratch)
-	return scratch
 }
 
 // appendWTF8Units decodes a WTF-8 byte run into UTF-16 code units.
@@ -1124,7 +1153,7 @@ func (js *jsonStringifier) write(v Value) (bool, error) {
 // every tick so a repeated reference cannot emit an unbounded string.
 func (js *jsonStringifier) tick() error {
 	js.work++
-	if js.r.allocMax > 0 || js.r.resultMax != 0 {
+	if js.r.allocMax > 0 || js.r.resultMax != 0 || (js.raw && js.r.lazy != nil && js.r.lazy.resultMaxNodes > 0) {
 		if err := js.boundOutput(); err != nil {
 			return err
 		}
@@ -1138,6 +1167,11 @@ func (js *jsonStringifier) tick() error {
 // boundOutput stops a stringify whose text exceeds the result limit, without
 // interrupting, or whose builder exceeds the allocation budget.
 func (js *jsonStringifier) boundOutput() error {
+	if js.raw {
+		if err := js.r.noteResultNodes(int64(js.work)); err != nil {
+			return err
+		}
+	}
 	n := int64(js.sb.Len())
 	if js.r.resultMax > 0 && n > js.r.resultMax {
 		js.r.resultUsed = n
@@ -1182,20 +1216,38 @@ const lowerHex = "0123456789abcdef"
 // quote implements QuoteJSONString (well-formed: lone surrogates as \uXXXX);
 // the interrupt flag is checked every interruptStride units of a long string.
 func (js *jsonStringifier) quote(s *String) error {
-	if s.kind == strRope {
-		s.flatten()
+	if s.kind == strLazy {
+		if s.lazyFlags&lazyJSONPlain != 0 {
+			js.sb.WriteASCII('"')
+			if js.raw {
+				writeASCIIString(&js.sb, s.s)
+			} else if err := js.quoteLazyPlainUTF16(s.s, int(s.n)); err != nil {
+				return err
+			}
+			js.sb.WriteASCII('"')
+			return nil
+		}
+		if js.raw && s.lazyFlags&lazyValidUTF8 != 0 {
+			js.sb.WriteASCII('"')
+			if err := js.quoteASCII(s.s); err != nil {
+				return err
+			}
+			js.sb.WriteASCII('"')
+			return nil
+		}
 	}
+	f := s.flatten()
 	js.sb.WriteASCII('"')
 	var err error
 	switch {
-	case s.jsonPlain:
-		writeASCIIString(&js.sb, s.s)
-	case s.kind == strASCII:
-		err = js.quoteASCII(s.s)
+	case f.jsonPlain:
+		writeASCIIString(&js.sb, f.s)
+	case f.kind == strASCII:
+		err = js.quoteASCII(f.s)
 	case js.raw:
-		err = js.quoteUTF8(s.u)
+		err = js.quoteUTF8(f.u)
 	default:
-		err = js.quoteUTF16(s.u)
+		err = js.quoteUTF16(f.u)
 	}
 	if err != nil {
 		return err

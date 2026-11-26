@@ -102,18 +102,18 @@ func (fd *FunctionData) Realm() *Realm { return fd.realm }
 
 // IsForeign reports whether v is a function, generator or async generator
 // whose code runs in another realm than r: a bytecode function another
-// realm created, or the generator of a call to one, reached directly or
+// realm created (including dynamic code from eval or the Function
+// constructors), or the generator of a call to one, reached directly or
 // through bound functions and proxy targets, or a callable proxy another
 // realm created, whose traps are that realm's code whatever its target.
 // That code's inline caches are bound in its own realm's table and its
 // prototype checks follow that realm's epoch, so calling or resuming it from
 // r gives wrong results or a Go panic; a host keeps the objects of a realm
-// inside it (engine-api.md, "One realm per value"). Dynamic code (eval, the
-// Function constructors) binds its caches in the calling realm and is not
-// foreign. A revoked proxy of r has no target and runs no code (using it is
-// a TypeError), so it is not foreign. IsForeign does not see a foreign
-// function reached through an object of another realm, the traps of a proxy
-// that is not callable among them.
+// inside it (engine-api.md, "One realm per value"). A revoked proxy of r has
+// no target and runs no code (using it is a TypeError), so it is not
+// foreign. IsForeign does not see a foreign function reached through an
+// object of another realm, the traps of a proxy that is not callable among
+// them.
 func (r *Realm) IsForeign(v Value) bool {
 	if !v.IsObject() {
 		return false
@@ -166,7 +166,7 @@ func (r *Realm) IsForeign(v Value) bool {
 		default:
 			return false
 		}
-		return fd != nil && fd.kind == FuncBytecode && fd.realm != r && fd.realm != nil && fd.meta.dyn == 0
+		return fd != nil && fd.kind == FuncBytecode && fd.realm != r && fd.realm != nil
 	}
 }
 
@@ -331,7 +331,7 @@ const MaxCallDepth = 512
 
 // EnterCall accounts one frame; the interpreter calls it for JS-to-JS calls.
 func (r *Realm) EnterCall() error {
-	if r.callDepth >= MaxCallDepth {
+	if r.callDepth >= r.callDepthLimit() {
 		return r.RangeError("Maximum call stack size exceeded")
 	}
 	r.callDepth++
@@ -391,7 +391,7 @@ func (r *Realm) Call(fn Value, this Value, args []Value) (Value, error) {
 // CallObject calls a function object known to be callable.
 func (r *Realm) CallObject(fn *Object, this Value, args []Value) (Value, error) {
 	fd := fn.internal.(*FunctionData)
-	if r.callDepth >= MaxCallDepth {
+	if r.callDepth >= r.callDepthLimit() {
 		return Undefined(), r.RangeError("Maximum call stack size exceeded")
 	}
 	r.callDepth++
@@ -440,7 +440,7 @@ func (r *Realm) Construct(fn Value, args []Value, newTarget *Object) (Value, err
 		newTarget = f
 	}
 	fd := f.internal.(*FunctionData)
-	if r.callDepth >= MaxCallDepth {
+	if r.callDepth >= r.callDepthLimit() {
 		return Undefined(), r.RangeError("Maximum call stack size exceeded")
 	}
 	r.callDepth++

@@ -12,18 +12,39 @@ import (
 var ErrAllocLimit = errors.New("moejs: allocation budget exceeded")
 
 // ErrResultTooLarge is returned by ToGo, Unmarshal, ToGoInto and AppendJSON
-// when the estimated result exceeds MaxResultBytes. The runtime is not
-// interrupted.
+// when the estimated result exceeds MaxResultBytes or MaxResultNodes. The
+// runtime is not interrupted.
 var ErrResultTooLarge = errors.New("moejs: result too large")
+
+// ErrLiveLimit is the sentinel returned by CheckLiveLimit (wrapped in a
+// *LiveLimitError) when the live JS heap exceeds MaxLiveBytes.
+var ErrLiveLimit = errors.New("moejs: live heap limit exceeded")
+
+// LiveLimitError is returned by CheckLiveLimit when MeasureLive exceeds
+// MaxLiveBytes.
+type LiveLimitError struct {
+	Limit int64
+	Live  int64
+}
+
+// Error reports the live heap overrun. The text starts with ErrLiveLimit's text.
+func (e *LiveLimitError) Error() string {
+	return fmt.Sprintf("moejs: live heap limit exceeded (live %d > limit %d)", e.Live, e.Limit)
+}
+
+// Is reports whether target is ErrLiveLimit.
+func (e *LiveLimitError) Is(target error) bool { return target == ErrLiveLimit }
 
 // AllocLimitError is the Value of the *InterruptedError returned when a
 // call exceeds its allocation budget. Used is what was charged before the
 // failing step, Requested is what that step asked for, and
-// Used+Requested > Limit.
+// Used+Requested > Limit. Stack holds the formatted JS stack trace captured
+// at the first overrun when JS frames were active ("" otherwise).
 type AllocLimitError struct {
 	Limit     int64
 	Used      int64
 	Requested int64
+	Stack     string
 }
 
 // Error reports the overrun. The text starts with ErrAllocLimit's text.
@@ -103,9 +124,45 @@ func (r *Realm) chargeSlow(n int64) error {
 		return nil
 	}
 	lim := &AllocLimitError{Limit: r.allocMax, Used: used, Requested: n}
-	r.lazyState().allocOverrun = lim
+	if r.interp.nframes > 0 {
+		lim.Stack = r.captureAllocStack()
+	}
+	lz := r.lazyState()
+	lz.allocOverrun = lim
+	lz.allocLimitHits++
 	r.Interrupt(lim)
 	return r.CheckInterrupt()
+}
+
+// allocStackLimit bounds the frames captured in an AllocLimitError so
+// capturing a stack during a deep recursion overrun stays bounded.
+const allocStackLimit = 32
+
+// captureAllocStack captures and formats up to allocStackLimit active JS
+// frames without triggering further allocation charges.
+//
+//go:noinline
+func (r *Realm) captureAllocStack() string {
+	if r.interp.nframes <= 0 || r.stackFormat == nil {
+		return ""
+	}
+	savedMax := r.allocMax
+	r.allocMax = 0
+	defer func() { r.allocMax = savedMax }()
+	var frames []StackFrame
+	if r.stackCaptureInto != nil {
+		var buf [allocStackLimit]StackFrame
+		frames = r.stackCaptureInto(r, buf[:0], nil, allocStackLimit)
+	} else if r.stackCapture != nil {
+		frames = r.stackCapture(r)
+		if len(frames) > allocStackLimit {
+			frames = frames[:allocStackLimit]
+		}
+	}
+	if len(frames) == 0 {
+		return ""
+	}
+	return r.stackFormat(r, frames)
 }
 
 // endOutermost ends the outermost call into the realm: it runs the jobs the
@@ -291,13 +348,77 @@ func (r *Realm) noteResult(n int64) error {
 	return ErrResultTooLarge
 }
 
-// resetResult clears the export counter at the start of one ToGo, Unmarshal,
+// resetResult clears the export counters at the start of one ToGo, Unmarshal,
 // ToGoInto or AppendJSON.
-func (r *Realm) resetResult() { r.resultUsed = 0 }
+func (r *Realm) resetResult() {
+	r.resultUsed = 0
+	if r.lazy != nil {
+		r.lazy.resultUsedNodes = 0
+	}
+}
+
+// resultMaxNodes returns the configured export node limit, or 0 when unbounded.
+func (r *Realm) resultMaxNodes() int64 {
+	if r.lazy == nil {
+		return 0
+	}
+	return r.lazy.resultMaxNodes
+}
+
+// chargeResultNodes accounts n exported nodes against MaxResultNodes.
+// Exceeding the limit returns ErrResultTooLarge without interrupting.
+func (r *Realm) chargeResultNodes(n int64) error {
+	l := r.lazy
+	if l == nil || l.resultMaxNodes <= 0 || n <= 0 {
+		return nil
+	}
+	l.resultUsedNodes += n
+	if l.resultUsedNodes < 0 || l.resultUsedNodes > l.resultMaxNodes {
+		if l.resultUsedNodes < 0 {
+			l.resultUsedNodes = math.MaxInt64
+		}
+		return ErrResultTooLarge
+	}
+	return nil
+}
+
+// checkResultNodesAhead rejects a container whose direct children alone would
+// exceed MaxResultNodes, before allocating the Go container.
+func (r *Realm) checkResultNodesAhead(extra int64) error {
+	l := r.lazy
+	if l == nil || l.resultMaxNodes <= 0 || extra <= 0 {
+		return nil
+	}
+	if extra > l.resultMaxNodes-l.resultUsedNodes {
+		l.resultUsedNodes = l.resultMaxNodes + 1
+		return ErrResultTooLarge
+	}
+	return nil
+}
+
+// noteResultNodes records a node count tracked outside chargeResultNodes (the
+// JSON stringifier's own counter) and reports whether it exceeds MaxResultNodes.
+func (r *Realm) noteResultNodes(n int64) error {
+	l := r.lazy
+	if l == nil || l.resultMaxNodes <= 0 {
+		return nil
+	}
+	if n > l.resultUsedNodes {
+		l.resultUsedNodes = n
+	}
+	if n > l.resultMaxNodes {
+		return ErrResultTooLarge
+	}
+	return nil
+}
 
 // ResultTooLarge reports whether the last host export stopped because the
-// estimated result exceeded the result limit. ToGoInto returns only a bool;
-// callers that would otherwise build the value another way consult this.
+// estimated result exceeded MaxResultBytes or MaxResultNodes. ToGoInto returns
+// only a bool; callers that would otherwise build the value another way consult
+// this.
 func (r *Realm) ResultTooLarge() bool {
-	return r.resultMax > 0 && r.resultUsed > r.resultMax
+	if r.resultMax > 0 && r.resultUsed > r.resultMax {
+		return true
+	}
+	return r.lazy != nil && r.lazy.resultMaxNodes > 0 && r.lazy.resultUsedNodes > r.lazy.resultMaxNodes
 }

@@ -306,7 +306,18 @@ func (r *Realm) runModulePrologue(m *moduleInstance) error {
 	}
 	insns := code.Code[:code.Module.BodyPC]
 	n := int(code.NumRegs)
-	regs := r.pushArgs(n)
+	st := &r.interp
+	base := st.sp
+	top := base + n
+	if top > len(st.stack) {
+		if r.allocMax <= 0 {
+			r.growStackFast(top)
+		} else if err := r.growStackLimited(top); err != nil {
+			return err
+		}
+	}
+	regs := st.stack[base:top:top]
+	st.sp = top
 	env := m.env
 	var err error
 	for pc := 0; pc < len(insns) && err == nil; {
@@ -350,7 +361,7 @@ var errPrologue = errors.New("engine: internal error: unexpected instruction in 
 // runModuleBody runs m's body from Module.BodyPC as a call of its function
 // object: the body of a module with top-level await returns its promise.
 func (r *Realm) runModuleBody(m *moduleInstance) (Value, error) {
-	if r.callDepth >= MaxCallDepth {
+	if r.callDepth >= r.callDepthLimit() {
 		return Undefined(), r.RangeError("Maximum call stack size exceeded")
 	}
 	r.callDepth++
@@ -386,15 +397,17 @@ func (r *Realm) enterModuleFrame(fn *Object) (Value, error) {
 	if top > len(st.stack) {
 		if r.allocMax <= 0 {
 			r.growStackFast(top)
-		} else {
-			r.growStackLimited(top)
+		} else if err := r.growStackLimited(top); err != nil {
+			return Undefined(), err
 		}
 	}
 	fi := st.nframes
 	if fi == len(st.frames) {
-		nf := make([]frameInfo, max(initialFrames, 2*len(st.frames)))
-		copy(nf, st.frames)
-		st.frames = nf
+		if r.allocMax <= 0 {
+			r.growFramesFast()
+		} else if err := r.growFramesLimited(); err != nil {
+			return Undefined(), err
+		}
 	}
 	st.frames[fi] = frameInfo{fn: fn, pc: uint32(code.Module.BodyPC), base: uint32(base)}
 	st.nframes = fi + 1

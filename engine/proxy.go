@@ -97,7 +97,7 @@ func (o *Object) IsRevokedProxy() bool {
 // proxyEnter counts an internal method of a proxy in the call depth; the
 // caller defers proxyLeave when it succeeds.
 func (r *Realm) proxyEnter() error {
-	if r.callDepth >= MaxCallDepth {
+	if r.callDepth >= r.callDepthLimit() {
 		return r.RangeError("Maximum call stack size exceeded")
 	}
 	r.callDepth++
@@ -1190,6 +1190,9 @@ func (r *Realm) proxyToGo(o *Object, v Value, st *toGoState) (any, error) {
 		if err != nil {
 			return fail(err)
 		}
+		if err := r.checkResultNodesAhead(n); err != nil {
+			return nil, err
+		}
 		// Grown by append, the length being the trap's word rather than
 		// storage, and so recorded for cycles only once complete: a proxy
 		// array that contains itself nests up to MaxToGoDepth.
@@ -1214,6 +1217,9 @@ func (r *Realm) proxyToGo(o *Object, v Value, st *toGoState) (any, error) {
 	keys, err := r.enumerableOwnKeys(o)
 	if err != nil {
 		return fail(err)
+	}
+	if err := r.checkResultNodesAhead(int64(len(keys))); err != nil {
+		return nil, err
 	}
 	out := make(map[string]any, len(keys))
 	st.add(o, out)

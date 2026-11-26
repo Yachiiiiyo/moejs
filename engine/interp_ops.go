@@ -99,8 +99,8 @@ func (r *Realm) callSetter(a *Accessor, receiver Value, key PropertyKey, v Value
 	if sp+1 > len(st.stack) {
 		if r.allocMax <= 0 {
 			r.growStackFast(sp + 1)
-		} else {
-			r.growStackLimited(sp + 1)
+		} else if err := r.growStackLimited(sp + 1); err != nil {
+			return err
 		}
 	}
 	st.stack[sp] = v
@@ -516,7 +516,7 @@ func (r *Realm) callValue(fn Value, this Value, args []Value) (Value, error) {
 	}
 	o := fn.AsObject()
 	fd := o.internal.(*FunctionData)
-	if r.callDepth >= MaxCallDepth {
+	if r.callDepth >= r.callDepthLimit() {
 		return Undefined(), r.RangeError("Maximum call stack size exceeded")
 	}
 	r.callDepth++
@@ -543,7 +543,7 @@ func (r *Realm) constructValue(fn Value, args []Value) (Value, error) {
 	}
 	o := fn.AsObject()
 	fd := o.internal.(*FunctionData)
-	if r.callDepth >= MaxCallDepth {
+	if r.callDepth >= r.callDepthLimit() {
 		return Undefined(), r.RangeError("Maximum call stack size exceeded")
 	}
 	r.callDepth++
@@ -595,8 +595,8 @@ func (r *Realm) spreadArgs(top int, v Value) ([]Value, error) {
 	if top+n > len(st.stack) {
 		if r.allocMax <= 0 {
 			r.growStackFast(top + n)
-		} else {
-			r.growStackLimited(top + n)
+		} else if err := r.growStackLimited(top + n); err != nil {
+			return nil, err
 		}
 	}
 	argv := st.stack[top : top+n : top+n]

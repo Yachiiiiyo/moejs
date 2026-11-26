@@ -96,22 +96,26 @@ func TestConcatAndRope(t *testing.T) {
 	rope := concat(long1, long2)
 	require.Equal(t, strRope, rope.kind)
 	assert.Equal(t, 70, rope.Len())
-	// At forces flattening in place.
+	// At resolves and caches the flattened *String atomically without mutating
+	// kind/left/right in place (race-free for concurrent readers).
 	assert.Equal(t, uint16('y'), rope.At(45))
-	assert.Equal(t, strASCII, rope.kind)
-	assert.Nil(t, rope.left)
-	assert.Nil(t, rope.right)
+	assert.Equal(t, strRope, rope.kind)
+	flat := rope.flat.Load()
+	require.NotNil(t, flat)
+	assert.Equal(t, strASCII, flat.kind)
 	assert.Equal(t, strings.Repeat("x", 40)+strings.Repeat("y", 30), rope.GoString())
-	// Flatten is idempotent.
-	rope.flatten()
-	assert.Equal(t, strASCII, rope.kind)
+	// Flatten is idempotent and returns the same cached *String.
+	assert.Same(t, flat, rope.flatten())
+	assert.True(t, rope.IsASCII())
 	assert.Equal(t, 70, rope.Len())
 
 	// Mixed kinds flatten to utf16.
 	mixed := concat(long1, FromGoString(strings.Repeat("é", 30)))
 	require.Equal(t, strRope, mixed.kind)
 	assert.Equal(t, uint16(0xE9), mixed.At(50))
-	assert.Equal(t, strUTF16, mixed.kind)
+	require.NotNil(t, mixed.flat.Load())
+	assert.Equal(t, strUTF16, mixed.flat.Load().kind)
+	assert.False(t, mixed.IsASCII())
 
 	// Empty operands are returned as-is.
 	assert.Same(t, a, concat(a, emptyString))
@@ -126,7 +130,8 @@ func TestDeepRopeFlatten(t *testing.T) {
 	}
 	assert.Equal(t, 64+40000, s.Len())
 	assert.Equal(t, uint16('b'), s.At(64+1))
-	assert.Equal(t, strASCII, s.kind)
+	require.NotNil(t, s.flat.Load())
+	assert.Equal(t, strASCII, s.flat.Load().kind)
 }
 
 func TestSubstringAcrossKinds(t *testing.T) {

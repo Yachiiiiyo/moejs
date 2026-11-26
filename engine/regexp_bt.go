@@ -40,13 +40,11 @@ type btInput struct {
 }
 
 func newBTInput(s *String, unicode bool) btInput {
-	if s.kind == strRope {
-		s.flatten()
+	if a, ok := s.ASCII(); ok {
+		return btInput{s: a, n: len(a), unicode: unicode}
 	}
-	if s.kind == strASCII {
-		return btInput{s: s.s, n: len(s.s), unicode: unicode}
-	}
-	return btInput{u: s.u, wide: true, n: len(s.u), unicode: unicode}
+	u := s.UTF16()
+	return btInput{u: u, wide: true, n: len(u), unicode: unicode}
 }
 
 func (in *btInput) unit(i int) rune {

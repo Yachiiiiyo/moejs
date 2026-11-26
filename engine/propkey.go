@@ -106,15 +106,13 @@ func parseArrayIndex(s string) (uint32, bool) {
 // become index keys, everything else is interned.
 func (r *Realm) KeyFromString(s *String) PropertyKey {
 	if s.atom == 0 {
-		if s.kind == strRope {
-			s.flatten()
-		}
-		if s.kind == strASCII {
-			if i, ok := parseArrayIndex(s.s); ok {
+		f := s.flatten()
+		if f.kind == strASCII {
+			if i, ok := parseArrayIndex(f.s); ok {
 				return IndexKey(i)
 			}
 		}
-		return StringKey(r.Intern(s))
+		return StringKey(r.Intern(f))
 	}
 	// indexString interns the small index strings (so for-in and
 	// Object.keys hand out atoms like "0"), and the intern table is global,

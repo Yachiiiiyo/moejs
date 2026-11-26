@@ -150,13 +150,11 @@ func (r *Realm) Intern(s *String) *String {
 	if s.atom != 0 {
 		return s
 	}
-	if s.kind == strRope {
-		s.flatten()
+	f := s.flatten()
+	if f.kind == strASCII {
+		return r.internASCII(f.s)
 	}
-	if s.kind == strASCII {
-		return r.internASCII(s.s)
-	}
-	return r.internUTF16(s)
+	return r.internUTF16(f)
 }
 
 // InternGoString interns a Go string.
