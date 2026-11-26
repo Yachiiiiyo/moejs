@@ -70,7 +70,14 @@ const (
 	allocBigIntBase int64 = 32
 	allocBigIntWord int64 = 8
 	allocExecResult int64 = 160 // regexp exec result array
+	allocShape      int64 = 128 // Shape is the 128-byte size class (120 bytes)
 )
+
+// ChargeAlloc accounts n estimated bytes against the current call's allocation
+// budget. It returns nil when no budget is active or n <= 0, and an
+// *InterruptedError wrapping *AllocLimitError when the charge exceeds the
+// budget.
+func (r *Realm) ChargeAlloc(n int64) error { return r.charge(n) }
 
 // charge accounts n estimated bytes against the current call's budget.
 // allocMax <= 0 means no budget: the check returns before any other work.
@@ -124,12 +131,12 @@ func (r *Realm) chargeSlow(n int64) error {
 		return nil
 	}
 	lim := &AllocLimitError{Limit: r.allocMax, Used: used, Requested: n}
-	if r.interp.nframes > 0 {
-		lim.Stack = r.captureAllocStack()
-	}
 	lz := r.lazyState()
 	lz.allocOverrun = lim
 	lz.allocLimitHits++
+	if r.interp.nframes > 0 {
+		lim.Stack = r.captureAllocStack()
+	}
 	r.Interrupt(lim)
 	return r.CheckInterrupt()
 }

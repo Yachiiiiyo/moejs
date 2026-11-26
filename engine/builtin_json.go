@@ -175,6 +175,9 @@ func (p *jsonParser) parse(text *String) (Value, error) {
 	if f.kind == strASCII {
 		return p.parseText(f.s)
 	}
+	if err := p.r.charge(int64(len(f.u)) + int64(len(f.u))/2); err != nil {
+		return Undefined(), err
+	}
 	return p.parseText(wtf8FromUTF16(f.u))
 }
 
@@ -399,6 +402,9 @@ func (p *jsonParser) str() (*String, error) {
 		case c == '"':
 			p.pos = i + 1
 			if high != 0 {
+				if i-start > maxStringLength {
+					return nil, p.r.invalidStringLength()
+				}
 				return p.plain(src[start:i]), nil
 			}
 			return p.lazyPlainWTF8(src[start:i])
@@ -418,7 +424,13 @@ func (p *jsonParser) str() (*String, error) {
 // literal with no escapes, charging decoded UTF-16 storage upfront when a
 // budget is active.
 func (p *jsonParser) lazyPlainWTF8(lit string) (*String, error) {
+	if int64(len(lit)) > int64(maxStringLength)*3 {
+		return nil, p.r.invalidStringLength()
+	}
 	n, hasLone := countWTF8Units(lit)
+	if n > maxStringLength {
+		return nil, p.r.invalidStringLength()
+	}
 	if p.r.allocMax > 0 {
 		if err := p.r.charge(int64(n)*2 + allocStringHdr); err != nil {
 			return nil, err
@@ -463,6 +475,9 @@ func (p *jsonParser) strSlow(start, i int, allASCII bool) (*String, error) {
 			p.pos = i + 1
 			if n == 0 {
 				return emptyString, nil
+			}
+			if n > maxStringLength {
+				return nil, p.r.invalidStringLength()
 			}
 			cost := int64(n) + allocStringHdr
 			if !allASCII {
@@ -557,6 +572,9 @@ func (p *jsonParser) key() (PropertyKey, error) {
 	for i < len(src) {
 		c := src[i]
 		if c == '"' {
+			if i-start > maxStringLength {
+				return PropertyKey{}, p.r.invalidStringLength()
+			}
 			p.pos = i + 1
 			return p.r.KeyFromGoString(src[start:i]), nil
 		}
@@ -969,6 +987,11 @@ func jsonStringify(r *Realm, this Value, args []Value) (Value, error) {
 	if err := js.sb.checkLength(r); err != nil {
 		return Undefined(), err
 	}
+	if js.hasOutputBound() {
+		if err := js.boundOutput(); err != nil {
+			return Undefined(), err
+		}
+	}
 	r.jsonSizeHint = int32(js.sb.Len())
 	return StringValue(js.sb.String()), nil
 }
@@ -1144,7 +1167,58 @@ func (js *jsonStringifier) write(v Value) (bool, error) {
 		return false, nil
 	}
 	// One primitive was appended (a quoted string is the unbounded case).
-	return true, js.sb.checkLength(js.r)
+	if err := js.sb.checkLength(js.r); err != nil {
+		return false, err
+	}
+	if js.hasOutputBound() {
+		if err := js.boundOutput(); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// hasOutputBound reports whether any output-size or allocation limit is active.
+func (js *jsonStringifier) hasOutputBound() bool {
+	return js.r.allocMax > 0 || js.r.resultMax != 0 || (js.raw && js.r.lazy != nil && js.r.lazy.resultMaxNodes > 0)
+}
+
+// outputBytes returns the builder's current output size in bytes (2 per code
+// unit once a non-raw builder has upgraded to UTF-16).
+func (js *jsonStringifier) outputBytes() int64 {
+	if !js.raw && js.sb.u != nil {
+		return 2 * int64(len(js.sb.u))
+	}
+	return int64(js.sb.Len())
+}
+
+// checkQuoteBound enforces maxStringLength, MaxResultBytes, and MaxAllocBytes
+// before writing or growing js.sb for a quoted string whose minimum appended
+// length (including the two quotes) is addUnits.
+func (js *jsonStringifier) checkQuoteBound(addUnits int, willUTF16 bool) error {
+	totalUnits := int64(js.sb.Len()) + int64(addUnits)
+	if totalUnits > int64(maxStringLength) {
+		return js.r.stringTooLong()
+	}
+	if js.r.resultMax == 0 && js.r.allocMax <= 0 {
+		return nil
+	}
+	totalBytes := totalUnits
+	if !js.raw && (willUTF16 || js.sb.u != nil) {
+		totalBytes = 2 * totalUnits
+	}
+	if js.r.resultMax > 0 && totalBytes > js.r.resultMax {
+		js.r.resultUsed = totalBytes
+		return ErrResultTooLarge
+	}
+	if js.r.allocMax > 0 && totalBytes > js.noted {
+		delta := totalBytes - js.noted
+		js.noted = totalBytes
+		if err := js.r.charge(delta); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // tick counts one unit of work, a value written or a property visited and
@@ -1153,7 +1227,7 @@ func (js *jsonStringifier) write(v Value) (bool, error) {
 // every tick so a repeated reference cannot emit an unbounded string.
 func (js *jsonStringifier) tick() error {
 	js.work++
-	if js.r.allocMax > 0 || js.r.resultMax != 0 || (js.raw && js.r.lazy != nil && js.r.lazy.resultMaxNodes > 0) {
+	if js.hasOutputBound() {
 		if err := js.boundOutput(); err != nil {
 			return err
 		}
@@ -1172,7 +1246,7 @@ func (js *jsonStringifier) boundOutput() error {
 			return err
 		}
 	}
-	n := int64(js.sb.Len())
+	n := js.outputBytes()
 	if js.r.resultMax > 0 && n > js.r.resultMax {
 		js.r.resultUsed = n
 		return ErrResultTooLarge
@@ -1218,16 +1292,28 @@ const lowerHex = "0123456789abcdef"
 func (js *jsonStringifier) quote(s *String) error {
 	if s.kind == strLazy {
 		if s.lazyFlags&lazyJSONPlain != 0 {
-			js.sb.WriteASCII('"')
 			if js.raw {
+				if err := js.checkQuoteBound(len(s.s)+2, false); err != nil {
+					return err
+				}
+				js.sb.WriteASCII('"')
 				writeASCIIString(&js.sb, s.s)
-			} else if err := js.quoteLazyPlainUTF16(s.s, int(s.n)); err != nil {
-				return err
+			} else {
+				if err := js.checkQuoteBound(int(s.n)+2, true); err != nil {
+					return err
+				}
+				js.sb.WriteASCII('"')
+				if err := js.quoteLazyPlainUTF16(s.s, int(s.n)); err != nil {
+					return err
+				}
 			}
 			js.sb.WriteASCII('"')
 			return nil
 		}
 		if js.raw && s.lazyFlags&lazyValidUTF8 != 0 {
+			if err := js.checkQuoteBound(len(s.s)+2, false); err != nil {
+				return err
+			}
 			js.sb.WriteASCII('"')
 			if err := js.quoteASCII(s.s); err != nil {
 				return err
@@ -1236,7 +1322,16 @@ func (js *jsonStringifier) quote(s *String) error {
 			return nil
 		}
 	}
+	willUTF16 := !js.raw && (js.sb.u != nil || s.kind == strUTF16 || (s.kind == strLazy && s.lazyFlags&lazyASCII == 0))
+	if err := js.checkQuoteBound(int(s.n)+2, willUTF16); err != nil {
+		return err
+	}
 	f := s.flatten()
+	if !js.raw && f.kind == strUTF16 && !willUTF16 {
+		if err := js.checkQuoteBound(int(f.n)+2, true); err != nil {
+			return err
+		}
+	}
 	js.sb.WriteASCII('"')
 	var err error
 	switch {

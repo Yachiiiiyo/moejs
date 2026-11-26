@@ -88,6 +88,10 @@ func (js *jsonStringifier) hostNode(o *Object) (bool, error) {
 		return false, nil
 	}
 	mark, workMark := js.sb.Len(), js.work
+	var nodesMark int64
+	if js.r.lazy != nil {
+		nodesMark = js.r.lazy.resultUsedNodes
+	}
 	if js.work > 0 {
 		js.work-- // write already ticked for o; hostValue ticks for it again
 	}
@@ -95,6 +99,9 @@ func (js *jsonStringifier) hostNode(o *Object) (bool, error) {
 	if !ok && err == nil {
 		js.sb.truncate(mark)
 		js.work = workMark
+		if js.r.lazy != nil {
+			js.r.lazy.resultUsedNodes = nodesMark
+		}
 	}
 	return ok, err
 }
@@ -189,7 +196,15 @@ func (js *jsonStringifier) hostValue(h *hostHeap, v any, depth int) (ok bool, er
 	if err != nil {
 		return false, err
 	}
-	return true, js.sb.checkLength(js.r)
+	if err := js.sb.checkLength(js.r); err != nil {
+		return false, err
+	}
+	if js.hasOutputBound() {
+		if err := js.boundOutput(); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 func hostString(js *jsonStringifier, _ *hostHeap, s string, _ int) (bool, error) {
@@ -199,7 +214,15 @@ func hostString(js *jsonStringifier, _ *hostHeap, s string, _ int) (bool, error)
 	if err := js.quoteGo(s); err != nil {
 		return false, err
 	}
-	return true, js.sb.checkLength(js.r) // each value: the walk stops at the first past the limit
+	if err := js.sb.checkLength(js.r); err != nil { // each value: the walk stops at the first past the limit
+		return false, err
+	}
+	if js.hasOutputBound() {
+		if err := js.boundOutput(); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 // hostStringList writes a map[string][]string value: a nil list is an
@@ -234,9 +257,22 @@ func hostStrings(js *jsonStringifier, list []string) (bool, error) {
 		if err := js.sb.checkLength(js.r); err != nil { // each string, as hostValue checks each value
 			return false, err
 		}
+		if js.hasOutputBound() {
+			if err := js.boundOutput(); err != nil {
+				return false, err
+			}
+		}
 	}
 	js.sb.WriteASCII(']')
-	return true, js.sb.checkLength(js.r)
+	if err := js.sb.checkLength(js.r); err != nil {
+		return false, err
+	}
+	if js.hasOutputBound() {
+		if err := js.boundOutput(); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 // hostMap writes the Go map m with its keys sorted, as materializeMap lays
@@ -276,6 +312,9 @@ func hostMap[V any](js *jsonStringifier, h *hostHeap, m map[string]V, depth int,
 		if i > 0 {
 			js.sb.WriteASCII(',')
 		}
+		if err = js.checkQuoteBound(len(seg[i].k)+2, false); err != nil {
+			break
+		}
 		js.sb.WriteASCII('"')
 		if err = js.quoteASCII(seg[i].k); err != nil {
 			break
@@ -304,7 +343,15 @@ func hostMap[V any](js *jsonStringifier, h *hostHeap, m map[string]V, depth int,
 		return false, err
 	}
 	js.sb.WriteASCII('}')
-	return true, js.sb.checkLength(js.r) // the keys and the braces
+	if err := js.sb.checkLength(js.r); err != nil { // the keys and the braces
+		return false, err
+	}
+	if js.hasOutputBound() {
+		if err := js.boundOutput(); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 // quoteGo quotes the Go string g as quote quotes FromGoString(g). An ASCII
@@ -319,7 +366,14 @@ func (js *jsonStringifier) quoteGo(g string) error {
 	i := jsonScan(g, 0, swarMSB)
 	plain := i == len(g)
 	if !plain && (g[i] >= 0x80 || !isASCII(g[i:])) && !(js.raw && utf8.ValidString(g)) {
-		return js.quote(FromGoString(g))
+		var tmp String
+		if !tryInitHostString(&tmp, g, maxStringLength) {
+			return js.r.stringTooLong()
+		}
+		return js.quote(&tmp)
+	}
+	if err := js.checkQuoteBound(len(g)+2, false); err != nil {
+		return err
 	}
 	js.sb.WriteASCII('"')
 	if plain {

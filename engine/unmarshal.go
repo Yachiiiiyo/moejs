@@ -92,7 +92,7 @@ func (r *Realm) Unmarshal(v Value, target any) (complete bool, err error) {
 	// AppendJSON's one walk has: a pending interrupt fails a value one of
 	// the walks counts 4096 nodes in, not one the two count 4096 in
 	// together.
-	d.size, d.left = 0, 4096
+	d.size, d.nodes, d.left = 0, 0, 4096
 	ok := d.value(v, rv.Elem(), 0)
 	return ok && d.err == nil, d.err
 }
@@ -122,7 +122,7 @@ func (r *Realm) ToGoInto(v Value, target any) (complete bool) {
 	if !d.plain(v, 0) || !d.within(0) {
 		return false
 	}
-	d.size, d.left = 0, 4096
+	d.size, d.nodes, d.left = 0, 0, 4096
 	return d.value(v, rv.Elem(), 0)
 }
 

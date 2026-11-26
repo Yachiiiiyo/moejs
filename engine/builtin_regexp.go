@@ -76,6 +76,8 @@ type compiledRegExp struct {
 	// with those characters runs on the backtracking VM (useBT) on the RE2
 	// fallback path.
 	btCR, btFoldWord bool
+	// anchoredStart is true when every match must begin at index 0 (non-multiline ^).
+	anchoredStart bool
 	// simple is the single-class matcher when the pattern is one character
 	// class with a greedy quantifier (regexp_simple.go), else nil.
 	simple *simpleClass
@@ -307,11 +309,12 @@ func compilePattern(key regexpCacheKey, units []uint16, flags regexpFlags) (*com
 		key.pattern = strings.Clone(key.pattern)
 	}
 	c := &compiledRegExp{
-		flags:  flags,
-		key:    key,
-		simple: compileSimpleClass(units, flags),
-		run:    compileRunPattern(ast, flags),
-		lit:    extractReqLiteral(ast.Root, flags),
+		flags:         flags,
+		key:           key,
+		anchoredStart: isAnchoredStart(ast.Root),
+		simple:        compileSimpleClass(units, flags),
+		run:           compileRunPattern(ast, flags),
+		lit:           extractReqLiteral(ast.Root, flags),
 	}
 	if reExact(ast.Root) {
 		if tr := compileRE2(ast, flags, len(units)); tr != nil {
@@ -446,44 +449,52 @@ func (sub *reSubject) advance(b int) int {
 // over code units (!c.exact or c.nat != nil), UTF-16 subjects skip the UTF-8
 // working copy completely; otherwise initRE2Subject builds (or reuses) the
 // realm's cached working copy.
-func (r *Realm) initRegExpSubject(sub *reSubject, s *String, c *compiledRegExp) {
+func (r *Realm) initRegExpSubject(sub *reSubject, s *String, c *compiledRegExp) error {
 	unicode := c.flags.unicode
 	if a, ok := s.ASCII(); ok {
 		*sub = reSubject{s: s, text: asciiBytes(a), ascii: true, unicode: unicode}
 		sub.crLS = c.btCR && strings.IndexByte(a, '\r') >= 0
-		return
+		return nil
 	}
 	if !c.exact || c.nat != nil {
 		*sub = reSubject{s: s, units: true, unicode: unicode}
-		return
+		return nil
 	}
-	r.initRE2Subject(sub, s, c)
+	return r.initRE2Subject(sub, s, c)
 }
 
 // initRE2Subject fills sub for RE2 matching on s and c, reusing the realm's
 // cached UTF-8 working copy for UTF-16 strings. In u mode a surrogate pair is
 // one character (its code point); every other surrogate unit is encoded as its
-// private-use stand-in rune (see regexp_translate.go).
-func (r *Realm) initRE2Subject(sub *reSubject, s *String, c *compiledRegExp) {
+// private-use stand-in rune (see regexp_translate.go). When MaxAllocBytes is
+// active, working-copy allocations are charged against the budget before make.
+func (r *Realm) initRE2Subject(sub *reSubject, s *String, c *compiledRegExp) error {
 	unicode := c.flags.unicode
 	if a, ok := s.ASCII(); ok {
 		*sub = reSubject{s: s, text: asciiBytes(a), ascii: true, unicode: unicode}
 		sub.crLS = c.btCR && strings.IndexByte(a, '\r') >= 0
-		return
+		return nil
 	}
 	if !c.exact {
 		*sub = reSubject{s: s, units: true, unicode: unicode}
-		return
+		return nil
 	}
 	st := r.regexpState()
 	for i := range st.subjects {
 		if st.subjects[i].s == s && st.subjects[i].unicode == unicode {
 			*sub = st.subjects[i]
-			return
+			return nil
 		}
 	}
 	u := s.UTF16()
-	text := make([]byte, 0, len(u)+len(u)/2)
+	initCap := len(u) + len(u)/2
+	if r.allocMax > 0 {
+		if err := r.charge(int64(initCap) + int64(len(u)+1)*4); err != nil {
+			*sub = reSubject{s: s, units: true, unicode: unicode}
+			return err
+		}
+	}
+	text := make([]byte, 0, initCap)
 	u2b := make([]int32, len(u)+1)
 	var crLS, foldWord, private bool
 	for i := 0; i < len(u); i++ {
@@ -514,6 +525,16 @@ func (r *Realm) initRE2Subject(sub *reSubject, s *String, c *compiledRegExp) {
 		}
 	}
 	u2b[len(u)] = int32(len(text))
+	if r.allocMax > 0 {
+		extra := int64(0)
+		if cap(text) > initCap {
+			extra = int64(cap(text) - initCap)
+		}
+		if err := r.charge(extra + int64(len(text)+1)*4); err != nil {
+			*sub = reSubject{s: s, units: true, unicode: unicode}
+			return err
+		}
+	}
 	b2u := make([]int32, len(text)+1)
 	for i := range len(u) {
 		for b := u2b[i]; b < u2b[i+1]; b++ {
@@ -524,6 +545,7 @@ func (r *Realm) initRE2Subject(sub *reSubject, s *String, c *compiledRegExp) {
 	*sub = reSubject{s: s, text: text, unicode: unicode, crLS: crLS, foldWord: foldWord, private: private, b2u: b2u, u2b: u2b}
 	st.subjects[st.subjNext] = *sub
 	st.subjNext = (st.subjNext + 1) % int32(len(st.subjects))
+	return nil
 }
 
 // --- matching ------------------------------------------------------------------
@@ -532,6 +554,9 @@ func (r *Realm) initRE2Subject(sub *reSubject, s *String, c *compiledRegExp) {
 // units when sub.ascii or sub.units, UTF-8 bytes otherwise) of the leftmost
 // match starting at or after bytePos (exactly at bytePos when sticky), or nil.
 func (c *compiledRegExp) matchAt(r *Realm, sub *reSubject, bytePos int, sticky bool) ([]int, error) {
+	if c.anchoredStart && bytePos > 0 {
+		return nil, nil
+	}
 	if c.run != nil {
 		if m, handled, err := c.run.match(r, sub, bytePos, sticky); handled {
 			return m, err
@@ -539,7 +564,7 @@ func (c *compiledRegExp) matchAt(r *Realm, sub *reSubject, bytePos int, sticky b
 	}
 	if c.lit != nil {
 		unitPos := sub.toUnit(bytePos)
-		nextUnit, ok := c.lit.scan(sub.s, unitPos, sticky)
+		nextUnit, ok := c.lit.scan(sub.s, unitPos, sticky || (unitPos == 0 && c.anchoredStart))
 		if !ok {
 			return nil, nil
 		}
@@ -570,9 +595,11 @@ func (c *compiledRegExp) matchAt(r *Realm, sub *reSubject, bytePos int, sticky b
 		// if RE2 differs on this subject).
 		if sub.units {
 			var reSub reSubject
-			r.initRE2Subject(&reSub, sub.s, c)
+			if err := r.initRE2Subject(&reSub, sub.s, c); err != nil {
+				return nil, err
+			}
 			if c.useBT(&reSub) {
-				return c.matchBT(r, sub, bytePos, sticky)
+				return c.matchBT(r, sub, bytePos, sticky || (bytePos == 0 && c.anchoredStart))
 			}
 			m, err := c.matchRE2(r, &reSub, reSub.toByte(unitPos), sticky)
 			if m == nil || err != nil {
@@ -583,7 +610,7 @@ func (c *compiledRegExp) matchAt(r *Realm, sub *reSubject, bytePos int, sticky b
 		}
 	}
 	if c.useBT(sub) {
-		return c.matchBT(r, sub, bytePos, sticky)
+		return c.matchBT(r, sub, bytePos, sticky || (bytePos == 0 && c.anchoredStart))
 	}
 	return c.matchRE2(r, sub, bytePos, sticky)
 }
@@ -691,7 +718,7 @@ func (c *compiledRegExp) findAll(r *Realm, sub *reSubject) ([][]int, error) {
 	sticky := c.flags.sticky
 	if c.nat == nil && !c.tr.minLen0 && !sticky && !sub.units && len(sub.text) <= regexpUninterruptedLimit && !c.useBT(sub) {
 		if c.lit != nil {
-			if _, ok := c.lit.scan(sub.s, 0, false); !ok {
+			if _, ok := c.lit.scan(sub.s, 0, c.anchoredStart); !ok {
 				return nil, nil
 			}
 		}
@@ -829,7 +856,9 @@ func (r *Realm) regexpBuiltinExec(rx *Object, d *RegExpData, s *String, sub *reS
 		if err != errRecompiled {
 			return nil, err
 		}
-		r.initRegExpSubject(sub, s, d.c)
+		if err := r.initRegExpSubject(sub, s, d.c); err != nil {
+			return nil, err
+		}
 	}
 	global, sticky := d.c.flags.global, d.c.flags.sticky
 	if !global && !sticky {
@@ -871,6 +900,11 @@ func (r *Realm) regexpBuiltinExec(rx *Object, d *RegExpData, s *String, sub *reS
 // lastIndex (the spec's index), and a failure advances past the pair
 // (AdvanceStringIndex from a lone trailing surrogate).
 func (r *Realm) regexpMatchFrom(c *compiledRegExp, s *String, sub *reSubject, lastIndex int, sticky bool) ([]int, error) {
+	if r.interruptFlag.Load() != 0 {
+		if err := r.CheckInterrupt(); err != nil {
+			return nil, err
+		}
+	}
 	if c.flags.unicode && lastIndex > 0 && lastIndex < s.Len() &&
 		isLowSurrogate(rune(s.At(lastIndex))) && isHighSurrogate(rune(s.At(lastIndex-1))) {
 		m, err := c.matchAt(r, sub, sub.toByte(lastIndex-1), true)
@@ -1207,7 +1241,9 @@ func (r *Realm) RegExpExec(rx *Object, s *String) (Value, error) {
 		return Undefined(), r.TypeError("RegExpExec requires a RegExp object")
 	}
 	var sub reSubject
-	r.initRegExpSubject(&sub, s, d.c)
+	if err := r.initRegExpSubject(&sub, s, d.c); err != nil {
+		return Undefined(), err
+	}
 	m, err := r.regexpBuiltinExec(rx, d, s, &sub)
 	if err != nil {
 		return Undefined(), err
@@ -1266,7 +1302,7 @@ func regexpProtoTest(r *Realm, this Value, args []Value) (Value, error) {
 			startPos := 0
 			if d.c.lit != nil {
 				var found bool
-				if startPos, found = d.c.lit.scan(s, 0, false); !found {
+				if startPos, found = d.c.lit.scan(s, 0, d.c.anchoredStart); !found {
 					return Bool(false), nil
 				}
 			}
@@ -1283,7 +1319,9 @@ func regexpProtoTest(r *Realm, this Value, args []Value) (Value, error) {
 				}
 				if !handled {
 					var sub reSubject
-					r.initRE2Subject(&sub, s, d.c)
+					if err := r.initRE2Subject(&sub, s, d.c); err != nil {
+						return Undefined(), err
+					}
 					if !d.c.useBT(&sub) {
 						re, err := d.c.program()
 						if err != nil {
@@ -1291,7 +1329,7 @@ func regexpProtoTest(r *Realm, this Value, args []Value) (Value, error) {
 						}
 						ok = re.Match(sub.text)
 					} else {
-						m, err := d.c.matchBT(r, &sub, sub.toByte(startPos), false)
+						m, err := d.c.matchBT(r, &sub, sub.toByte(startPos), startPos == 0 && d.c.anchoredStart)
 						if err != nil {
 							return Undefined(), err
 						}
@@ -1306,7 +1344,9 @@ func regexpProtoTest(r *Realm, this Value, args []Value) (Value, error) {
 		return Bool(ok), nil
 	}
 	var sub reSubject
-	r.initRegExpSubject(&sub, s, d.c)
+	if err := r.initRegExpSubject(&sub, s, d.c); err != nil {
+		return Undefined(), err
+	}
 	m, err := r.regexpBuiltinExec(rx, d, s, &sub)
 	if err != nil {
 		return Undefined(), err
@@ -1514,7 +1554,9 @@ func regexpMatch(r *Realm, rx *Object, d *RegExpData, s *String) (Value, error) 
 		return ObjectValue(r.NewArrayFromSlice(items)), nil
 	}
 	var sub reSubject
-	r.initRegExpSubject(&sub, s, d.c)
+	if err := r.initRegExpSubject(&sub, s, d.c); err != nil {
+		return Undefined(), err
+	}
 	if !d.c.flags.global {
 		m, err := r.regexpBuiltinExec(rx, d, s, &sub)
 		if err != nil {
@@ -1555,7 +1597,9 @@ func regexpSplit(r *Realm, d *RegExpData, s *String, lim uint32) (Value, error) 
 		return ObjectValue(r.NewArrayLen(0)), nil
 	}
 	var sub reSubject
-	r.initRegExpSubject(&sub, s, d.c)
+	if err := r.initRegExpSubject(&sub, s, d.c); err != nil {
+		return Undefined(), err
+	}
 	// The spec's splitter is a RegExp of this realm's %RegExp% (the
 	// species guard holds), so each of its matches updates the statics,
 	// whatever rx's realm or class.
@@ -1573,7 +1617,7 @@ func regexpSplit(r *Realm, d *RegExpData, s *String, lim uint32) (Value, error) 
 		return ObjectValue(r.NewArray(StringValue(s))), nil
 	}
 	if d.c.lit != nil {
-		if _, ok := d.c.lit.scan(s, 0, false); !ok {
+		if _, ok := d.c.lit.scan(s, 0, d.c.anchoredStart); !ok {
 			return ObjectValue(r.NewArray(StringValue(s))), nil
 		}
 	}
@@ -1648,14 +1692,16 @@ func regexpReplace(r *Realm, rx *Object, d *RegExpData, s *String, replaceValue 
 		return r.simpleReplace(rx, d, s, replaceValue, tmpl)
 	}
 	var sub reSubject
-	r.initRegExpSubject(&sub, s, d.c)
+	if err := r.initRegExpSubject(&sub, s, d.c); err != nil {
+		return Undefined(), err
+	}
 	var matches [][]int
 	if global {
 		if err := r.setRegExpLastIndex(rx, 0); err != nil {
 			return Undefined(), err
 		}
 		if d.c.lit != nil {
-			if _, ok := d.c.lit.scan(s, 0, d.c.flags.sticky); !ok {
+			if _, ok := d.c.lit.scan(s, 0, d.c.flags.sticky || d.c.anchoredStart); !ok {
 				return StringValue(s), nil
 			}
 		}

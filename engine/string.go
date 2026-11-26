@@ -355,6 +355,16 @@ func (r *Realm) Concat(a, b *String) (*String, error) {
 	if b.n == 0 {
 		return a, nil
 	}
+	if a.kind >= strRope {
+		if f := a.flat.Load(); f != nil {
+			a = f
+		}
+	}
+	if b.kind >= strRope {
+		if f := b.flat.Load(); f != nil {
+			b = f
+		}
+	}
 	n := int(a.n) + int(b.n) // both <= MaxStringLength: cannot overflow
 	if n > maxStringLength {
 		return nil, r.invalidStringLength()
@@ -403,6 +413,11 @@ func appendUnits(u []uint16, s *String) []uint16 {
 // Substring returns the code units in [start, end). Bounds must be valid.
 func (s *String) Substring(start, end int) *String {
 	if start <= 0 && end >= int(s.n) {
+		if s.kind == strRope {
+			if f := s.flat.Load(); f != nil {
+				return f
+			}
+		}
 		return s
 	}
 	if start >= end {
@@ -482,7 +497,8 @@ func (s *String) Equals(t *String) bool {
 	return slices.Equal(sf.u, tf.u)
 }
 
-// EqualsGoString compares against an ASCII/UTF-8 Go string.
+// EqualsGoString compares against an ASCII/UTF-8 Go string. Invalid UTF-8 in g
+// never matches, and lone surrogates in s never match U+FFFD in g.
 func (s *String) EqualsGoString(g string) bool {
 	if s.kind == strASCII {
 		return s.s == g
@@ -494,10 +510,36 @@ func (s *String) EqualsGoString(g string) bool {
 	if f.kind == strASCII {
 		return f.s == g
 	}
-	if isASCII(g) {
-		return false
+	u, i := f.u, 0
+	for j := 0; j < len(g); {
+		c := g[j]
+		if c < 0x80 {
+			if i >= len(u) || u[i] != uint16(c) {
+				return false
+			}
+			i++
+			j++
+			continue
+		}
+		rn, w := utf8.DecodeRuneInString(g[j:])
+		if rn == utf8.RuneError && w == 1 {
+			return false
+		}
+		j += w
+		if rn < 0x10000 {
+			if i >= len(u) || u[i] != uint16(rn) {
+				return false
+			}
+			i++
+			continue
+		}
+		hi, lo := utf16.EncodeRune(rn)
+		if i+1 >= len(u) || u[i] != uint16(hi) || u[i+1] != uint16(lo) {
+			return false
+		}
+		i += 2
 	}
-	return f.GoString() == g && utf8.ValidString(g)
+	return i == len(u)
 }
 
 // Compare orders by code units: -1, 0 or 1.
@@ -544,7 +586,7 @@ func (s *String) IndexOf(sub *String, from int) int {
 	if int(sub.n) == 0 {
 		return min(from, int(s.n))
 	}
-	if from+int(sub.n) > int(s.n) {
+	if from > int(s.n)-int(sub.n) {
 		return -1
 	}
 	sf, subf := s.flatten(), sub.flatten()

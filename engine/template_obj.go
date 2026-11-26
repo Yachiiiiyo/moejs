@@ -106,13 +106,21 @@ func (t *ObjectTemplate) resolveShape(r *Realm) *Shape {
 // template t populated with values in t's key order. If fewer values than keys
 // are supplied, the remaining properties are set to undefined; extra values
 // beyond len(t.keys) are ignored. When an allocation budget is active, the
-// object and its slots are charged.
-func (r *Realm) NewObjectFrom(t *ObjectTemplate, values ...Value) *Object {
+// object and its slots are charged and a budget overrun or pending interrupt
+// returns nil and the error without producing a truncated object.
+func (r *Realm) NewObjectFrom(t *ObjectTemplate, values ...Value) (*Object, error) {
 	if t == nil || len(t.keys) == 0 {
-		return r.NewObject()
+		if err := r.charge(allocObjectBase); err != nil {
+			return nil, err
+		}
+		return &Object{shape: r.plainRoot, proto: r.plainRoot.proto, class: ClassObject, flags: flagExtensible}, nil
 	}
 	if t.slow {
 		return r.newObjectFromSlow(t, values)
+	}
+	n := len(t.keys)
+	if err := r.charge(allocObjectBase + int64(n)*allocValue); err != nil {
+		return nil, err
 	}
 	var shape *Shape
 	if r.plainRoot.shared {
@@ -126,10 +134,6 @@ func (r *Realm) NewObjectFrom(t *ObjectTemplate, values ...Value) *Object {
 	}
 	if shape == nil {
 		shape = t.resolveShape(r)
-	}
-	n := len(t.keys)
-	if r.allocMax > 0 {
-		r.chargeNote(allocObjectBase + int64(n)*allocValue)
 	}
 	var o *Object
 	var slots []Value
@@ -169,16 +173,19 @@ func (r *Realm) NewObjectFrom(t *ObjectTemplate, values ...Value) *Object {
 			slots[i] = u
 		}
 	}
-	return o
+	return o, nil
 }
 
-func (r *Realm) newObjectFromSlow(t *ObjectTemplate, values []Value) *Object {
-	o := r.NewObject()
+func (r *Realm) newObjectFromSlow(t *ObjectTemplate, values []Value) (*Object, error) {
+	if err := r.CheckInterrupt(); err != nil {
+		return nil, err
+	}
+	if err := r.charge(allocObjectBase); err != nil {
+		return nil, err
+	}
+	o := &Object{shape: r.plainRoot, proto: r.plainRoot.proto, class: ClassObject, flags: flagExtensible}
 	u := Undefined()
 	for i, pk := range t.keys {
-		if r.allocMax > 0 && r.Interrupted() {
-			return o
-		}
 		v := u
 		if i < len(values) {
 			v = values[i]
@@ -188,6 +195,9 @@ func (r *Realm) newObjectFromSlow(t *ObjectTemplate, values []Value) *Object {
 		} else {
 			o.addProp(r, pk, propCell{value: v, attrs: attrDefault})
 		}
+		if err := r.CheckInterrupt(); err != nil {
+			return nil, err
+		}
 	}
-	return o
+	return o, nil
 }

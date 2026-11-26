@@ -226,11 +226,11 @@ func (r *Realm) isReflectCall(fn *Object, fd *FunctionData) bool {
 	if fd.kind != FuncNative || fd.name != AtomApply && fd.name != AtomConstruct {
 		return false
 	}
-	ns, ok := r.Global.GetOwnDataValue(StringKey(AtomReflect))
+	ns, ok := peekOwnDataValue(r.Global, StringKey(AtomReflect))
 	if !ok || !ns.IsObject() {
 		return false
 	}
-	v, ok := ns.AsObject().GetOwnDataValue(StringKey(fd.name))
+	v, ok := peekOwnDataValue(ns.AsObject(), StringKey(fd.name))
 	return ok && v.IsObject() && v.AsObject() == fn
 }
 
@@ -251,7 +251,7 @@ func (r *Realm) isCallOrApply(fn *Object, fd *FunctionData) bool {
 	if fd.kind != FuncNative || fd.name != AtomCall && fd.name != AtomApply {
 		return false
 	}
-	v, ok := r.FunctionPrototype.GetOwnDataValue(StringKey(fd.name))
+	v, ok := peekOwnDataValue(r.FunctionPrototype, StringKey(fd.name))
 	return ok && v.IsObject() && v.AsObject() == fn
 }
 
@@ -274,7 +274,9 @@ func (r *Realm) stackReceiver(v Value) (*Object, uint32) {
 	case v.IsBool():
 		proto, class = r.BooleanPrototype, ClassBoolean
 	case v.IsBigInt():
-		r.lateAt(lateBigInt)
+		if r.BigIntPrototype == nil && (r.lazy == nil || r.lazy.allocOverrun == nil) {
+			r.lateAt(lateBigInt)
+		}
 		proto, class = r.BigIntPrototype, ClassBigInt
 	case v.IsSymbol():
 		class = ClassSymbol
@@ -406,13 +408,82 @@ func appendFrameLocation(b []byte, f StackFrame) []byte {
 	return b
 }
 
+// isUnmaterializedHost reports whether o is a lazy host container placeholder
+// that has not yet been materialized. Stack formatting skips these so error
+// and alloc-limit traces never materialize host data or mutate realm state.
+func isUnmaterializedHost(o *Object) bool {
+	return o.flags&(flagHasLazy|flagHostNode) == flagHasLazy|flagHostNode && o.shape != nil && o.shape.key == hostSentinelKey
+}
+
+// peekOwnCell reads an own property cell without side effects: it never
+// materializes host placeholders, never triggers lazy property installers or
+// function prototype materialization, and tolerates a nil dict.
+func peekOwnCell(o *Object, key PropertyKey) (propCell, bool) {
+	if isUnmaterializedHost(o) {
+		return propCell{}, false
+	}
+	if key.IsIndex() {
+		i := key.Index()
+		if int(i) < len(o.elements) {
+			if v := o.elements[i]; !v.IsHole() {
+				return propCell{value: v, attrs: o.elementAttrs()}, true
+			}
+		}
+		if o.dict != nil && o.dict.sparse != nil {
+			c, ok := o.dict.sparse[i]
+			return c, ok
+		}
+		return propCell{}, false
+	}
+	if o.flags&flagDict == 0 {
+		if o.shape == nil {
+			return propCell{}, false
+		}
+		slot, attrs, ok := o.shape.Lookup(key)
+		if !ok || attrs&attrLazy != 0 {
+			return propCell{}, false
+		}
+		return propCell{value: o.slots[slot], attrs: attrs}, true
+	}
+	if o.dict == nil {
+		return propCell{}, false
+	}
+	c, ok := o.dict.lookup(key)
+	if !ok || c.attrs&attrLazy != 0 {
+		return propCell{}, false
+	}
+	return *c, true
+}
+
+func peekOwnDataValue(o *Object, key PropertyKey) (Value, bool) {
+	c, ok := peekOwnCell(o, key)
+	if !ok || c.attrs&attrAccessor != 0 {
+		return Value{}, false
+	}
+	return c.value, true
+}
+
+func peekDataNoThrow(o *Object, key PropertyKey) (Value, bool) {
+	for obj := o; obj != nil; obj = obj.proto {
+		c, ok := peekOwnCell(obj, key)
+		if !ok {
+			continue
+		}
+		if c.attrs&attrAccessor != 0 {
+			return Value{}, false
+		}
+		return c.value, true
+	}
+	return Value{}, false
+}
+
 // stackFunctionName is V8's JSFunction::GetDebugName: the `name` data
 // property when it is a string, else the function's initial name.
 func stackFunctionName(fn *Object) string {
 	if fn == nil {
 		return ""
 	}
-	if v, ok := lookupDataNoThrow(fn, StringKey(AtomName)); ok && v.IsString() {
+	if v, ok := peekDataNoThrow(fn, StringKey(AtomName)); ok && v.IsString() {
 		return v.AsString().GoString()
 	}
 	return initialFunctionName(fn)
@@ -456,7 +527,7 @@ func (r *Realm) constructorName(start, self *Object, class Class) string {
 		if obj == self {
 			continue
 		}
-		if v, ok := obj.GetOwnDataValue(StringKey(AtomConstructor)); ok && v.IsObject() {
+		if v, ok := peekOwnDataValue(obj, StringKey(AtomConstructor)); ok && v.IsObject() {
 			if fd := v.AsObject().FunctionData(); fd != nil && fd.kind != FuncBound {
 				if name := initialFunctionName(v.AsObject()); name != "" && name != "Object" {
 					return name
@@ -500,7 +571,7 @@ func (r *Realm) stackMethodName(f StackFrame, steps *int) string {
 			if r.stackStep(steps) {
 				return ""
 			}
-			c, ok := obj.getOwnCell(key)
+			c, ok := peekOwnCell(obj, key)
 			if !ok {
 				continue
 			}
@@ -520,7 +591,13 @@ func (r *Realm) inferMethodName(start, fn *Object, steps *int) string {
 	var found PropertyKey
 	have := false
 	for obj := start; obj != nil; obj = obj.proto {
+		if isUnmaterializedHost(obj) {
+			continue
+		}
 		if obj.flags&flagDict == 0 {
+			if obj.shape == nil {
+				continue
+			}
 			for i, p := range obj.shape.Props() {
 				if r.stackStep(steps) {
 					return ""
@@ -535,6 +612,9 @@ func (r *Realm) inferMethodName(start, fn *Object, steps *int) string {
 					found, have = p.key, true
 				}
 			}
+			continue
+		}
+		if obj.dict == nil {
 			continue
 		}
 		for i := range obj.dict.entries {
@@ -570,11 +650,15 @@ func holdsFunction(c propCell, fn *Object) bool {
 }
 
 // stackStep counts one unit of formatting work and reports, every
-// interruptStride units, whether the realm was interrupted, in which case
+// interruptStride units, whether the realm was interrupted (or whether an
+// allocation-overrun stack capture has hit its scan budget), in which case
 // the name inference gives up.
 func (r *Realm) stackStep(steps *int) bool {
 	*steps++
-	return *steps%interruptStride == 0 && r.interruptFlag.Load() != 0
+	if *steps%interruptStride == 0 && r.interruptFlag.Load() != 0 {
+		return true
+	}
+	return *steps >= interruptStride && r.lazy != nil && r.lazy.allocOverrun != nil
 }
 
 // isIdentifierName is V8's String::IsIdentifier.

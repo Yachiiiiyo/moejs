@@ -182,7 +182,7 @@ func relativePos(f float64, n int) int {
 // hasSubstringAt reports whether sub occurs in s at unit offset at.
 func hasSubstringAt(s, sub *String, at int) bool {
 	n := sub.Len()
-	if at < 0 || at+n > s.Len() {
+	if at < 0 || at > s.Len()-n {
 		return false
 	}
 	if n == 0 {
@@ -540,7 +540,7 @@ func stringToLower(r *Realm, s *String) (*String, error) {
 			i++
 		}
 		if i == len(f.s) {
-			return s, nil
+			return f, nil
 		}
 		out, b := newASCIIBuf(len(f.s))
 		copy(b, f.s)
@@ -596,7 +596,7 @@ func stringToUpper(r *Realm, s *String) (*String, error) {
 			i++
 		}
 		if i == len(f.s) {
-			return s, nil
+			return f, nil
 		}
 		out, b := newASCIIBuf(len(f.s))
 		copy(b, f.s)
@@ -758,6 +758,9 @@ func trimString(s *String, start, end bool) *String {
 		}
 	}
 	if a == 0 && b == n {
+		if s.kind == strRope || f.kind == strASCII {
+			return f
+		}
 		return s
 	}
 	return f.Substring(a, b)
@@ -1242,6 +1245,11 @@ func stringReplace(r *Realm, this Value, args []Value, all bool) (Value, error) 
 	n, m := s.Len(), search.Len()
 	first := s.IndexOf(search, 0)
 	if first < 0 {
+		if s.kind == strRope {
+			if f := s.flat.Load(); f != nil {
+				return StringValue(f), nil
+			}
+		}
 		return StringValue(s), nil
 	}
 	var sb StringBuilder

@@ -1,6 +1,9 @@
 package engine
 
-import "unsafe"
+import (
+	"reflect"
+	"unsafe"
+)
 
 // Live heap measurement and cross-call leak guard.
 //
@@ -16,7 +19,8 @@ import "unsafe"
 
 // MeasureLive walks the live JS graph reachable from r's roots and returns a
 // conservative estimate in bytes of realm-owned memory currently retained.
-// It updates the realm's last measured live-bytes telemetry (Stats.LiveBytes).
+// It updates the realm's last measured live-bytes telemetry (Stats.LiveBytes)
+// when the walk completes without interruption.
 func (r *Realm) MeasureLive() int64 {
 	return r.MeasureLiveWith(nil)
 }
@@ -25,11 +29,18 @@ func (r *Realm) MeasureLive() int64 {
 // (such as a Runtime's loaded module environment) and optional extra root
 // values (such as a host's active argument stack).
 func (r *Realm) MeasureLiveWith(env *ModuleEnv, extraRoots ...Value) int64 {
+	live, _ := r.measureLiveWith(env, extraRoots)
+	return live
+}
+
+func (r *Realm) measureLiveWith(env *ModuleEnv, extraRoots []Value) (int64, bool) {
 	w := newLiveWalker(r)
 	w.seed(env, extraRoots)
 	w.drain()
-	r.lazyState().lastLive = w.total
-	return w.total
+	if !w.stop {
+		r.lazyState().lastLive = w.total
+	}
+	return w.total, w.stop
 }
 
 // MaxLiveBytes returns the configured live heap threshold (0 if unlimited).
@@ -54,7 +65,9 @@ func (r *Realm) SetMaxLiveBytes(n int64) {
 
 // CheckLiveLimit measures the realm's live heap when MaxLiveBytes > 0 and
 // returns *LiveLimitError (matching ErrLiveLimit) if the live size exceeds the
-// limit. It does not interrupt the realm or panic.
+// limit, or *InterruptedError if the walk was aborted early by a pending
+// interrupt before exceeding the limit. It never returns a false-negative nil
+// on a truncated walk, and does not itself interrupt the realm or panic.
 func (r *Realm) CheckLiveLimit() error {
 	return r.CheckLiveLimitWith(nil)
 }
@@ -66,12 +79,43 @@ func (r *Realm) CheckLiveLimitWith(env *ModuleEnv, extraRoots ...Value) error {
 	if limit <= 0 {
 		return nil
 	}
-	live := r.MeasureLiveWith(env, extraRoots...)
-	if live > limit {
-		return &LiveLimitError{Limit: limit, Live: live}
+	for range 2 {
+		live, stopped := r.measureLiveWith(env, extraRoots)
+		if live > limit {
+			return &LiveLimitError{Limit: limit, Live: live}
+		}
+		if !stopped {
+			return nil
+		}
+		if err := r.CheckInterrupt(); err != nil {
+			return err
+		}
+		// Interrupt cleared concurrently right after stopping the walk; retry
+		// once so we do not return a false-negative nil on a truncated sum.
 	}
-	return nil
+	if err := r.CheckInterrupt(); err != nil {
+		return err
+	}
+	return &InterruptedError{}
 }
+
+// hostContainerKey uniquely identifies a Go map or slice backing array visited
+// during MeasureLive so cyclic Go containers terminate and shared DAGs are not
+// exponentially over-counted.
+type hostContainerKey struct {
+	kind uint8
+	ptr  uintptr
+}
+
+const (
+	hostKindMapAny uint8 = 1 + iota
+	hostKindSliceAny
+	hostKindMapStr
+	hostKindSliceStr
+	hostKindMapStrSlice
+	hostKindSliceMaps
+	hostKindBytes
+)
 
 type liveWalker struct {
 	r     *Realm
@@ -92,6 +136,8 @@ type liveWalker struct {
 	seenReact   map[*promiseReaction]struct{}
 	seenCombine map[*combineState]struct{}
 	seenMod     map[*moduleInstance]struct{}
+	seenDyn     map[*dynRoot]struct{}
+	seenHost    map[hostContainerKey]int // map -> 0; slice -> max length already walked
 
 	// Explicit iterative work stacks (zero Go recursion).
 	objStack   []*Object
@@ -152,7 +198,11 @@ func (w *liveWalker) seed(env *ModuleEnv, extraRoots []Value) {
 		w.markValue(v)
 	}
 
-	// Realm-local root shapes.
+	// Realm-local root shapes (shared shapes are filtered out by markShape).
+	w.markShape(r.plainRoot)
+	w.markShape(r.nullProtoRoot)
+	w.markShape(r.arrayRoot)
+	w.markShape(r.funcShape)
 	for _, sh := range r.rootShapes {
 		w.markShape(sh)
 	}
@@ -202,6 +252,28 @@ func (w *liveWalker) seed(env *ModuleEnv, extraRoots []Value) {
 		if mm := lz.modules; mm != nil {
 			for _, m := range mm.instances {
 				w.markModuleInstance(m)
+			}
+			if len(mm.refs) > 0 {
+				w.total += int64(len(mm.refs)) * 32
+				for _, ref := range mm.refs {
+					if ref != nil {
+						w.markObj(ref.meta)
+					}
+				}
+			}
+		}
+		if ds := lz.dyn; ds != nil {
+			w.total += 96 + int64(cap(ds.held))*8
+			for k, d := range ds.evals {
+				w.total += 64 + int64(len(k.src))
+				w.markDynRoot(d)
+			}
+			for k, d := range ds.funcs {
+				w.total += 80 + int64(len(k.params)) + int64(len(k.body))
+				w.markDynRoot(d)
+			}
+			for _, d := range ds.held {
+				w.markDynRoot(d)
 			}
 		}
 		w.markShape(lz.argumentsShape)
@@ -390,6 +462,90 @@ func (w *liveWalker) markValue(v Value) {
 	}
 }
 
+func (w *liveWalker) markDynRoot(d *dynRoot) {
+	if d == nil {
+		return
+	}
+	if w.seenDyn == nil {
+		w.seenDyn = make(map[*dynRoot]struct{}, 4)
+	}
+	if _, seen := w.seenDyn[d]; seen {
+		return
+	}
+	w.seenDyn[d] = struct{}{}
+	w.total += 160 + int64(cap(d.bound))*16 + int64(cap(d.fds))*8
+	if d.code != nil {
+		w.total += int64(len(d.code.Code)) * 4
+	}
+	if d.ref != nil {
+		w.markObj(d.ref.meta)
+	}
+	// Walk the realm-private funcMeta tree iteratively (holds constants, keys,
+	// names, and tagged-template objects).
+	stack := []*funcMeta{&d.funcMeta}
+	for len(stack) > 0 {
+		if !w.tick() {
+			return
+		}
+		n := len(stack) - 1
+		m := stack[n]
+		stack = stack[:n]
+		w.total += 96 + int64(cap(m.consts))*allocValue + int64(cap(m.keys))*allocValue + int64(cap(m.names))*8
+		w.markStr(m.name)
+		for _, v := range m.consts {
+			w.markValue(v)
+		}
+		for _, k := range m.keys {
+			w.markKey(k)
+		}
+		for _, s := range m.names {
+			w.markStr(s)
+		}
+		for _, ch := range m.children {
+			if ch != nil {
+				stack = append(stack, ch)
+			}
+		}
+	}
+	for _, fd := range d.fds {
+		if fd != nil {
+			w.visitFuncData(fd)
+		}
+	}
+}
+
+func (w *liveWalker) visitFuncData(x *FunctionData) {
+	w.markEnv(x.env)
+	w.markValue(x.thisValue)
+	w.markStr(x.name)
+	// Compiled bytecode templates (x.code, x.meta) are shared/static and skipped.
+	switch d := x.data.(type) {
+	case *boundFunc:
+		w.markObj(d.target)
+		w.total += int64(cap(d.args)) * allocValue
+		for _, a := range d.args {
+			w.markValue(a)
+		}
+	case *Object:
+		w.markObj(d)
+	case *proxyData:
+		w.markObj(d.target)
+		w.markObj(d.handler)
+	case *resolvingFns:
+		w.markObj(d.promise)
+	case *capabilityExecutor:
+		w.markValue(d.resolve)
+		w.markValue(d.reject)
+	case *finallyData:
+		w.markObj(d.onFinally)
+		w.markObj(d.c)
+	case *Value:
+		w.markValue(*d)
+	case *combineElement:
+		w.markCombineState(d.state)
+	}
+}
+
 func (w *liveWalker) markModuleInstance(m *moduleInstance) {
 	if m == nil {
 		return
@@ -460,6 +616,17 @@ func (w *liveWalker) markReaction(re *promiseReaction) {
 			w.markValue(rx.it)
 			w.markValue(rx.next)
 			w.markObj(rx.arrayLike)
+		case *dynamicImport:
+			w.total += 128
+			w.markObj(rx.promise)
+			w.markStr(rx.specifier)
+		case *asyncFromSyncStep:
+			w.total += 64
+			w.markObj(rx.promise)
+			if rx.sync != nil {
+				w.markValue(rx.sync.it)
+				w.markValue(rx.sync.next)
+			}
 		}
 	}
 }
@@ -534,6 +701,24 @@ func (w *liveWalker) visitWeakSide(ws *weakSide) {
 	}
 }
 
+func (w *liveWalker) visitDict(d *dictProps) {
+	w.total += 96 + int64(len(d.index))*32 + int64(cap(d.entries))*int64(unsafe.Sizeof(dictEntry{})) + int64(len(d.sparse))*40
+	for i := range d.entries {
+		e := &d.entries[i]
+		if e.live {
+			w.markKey(e.key)
+			w.markValue(e.cell.value)
+		}
+	}
+	for _, c := range d.sparse {
+		w.markValue(c.value)
+	}
+	if d.weak != nil {
+		w.visitWeakSide(d.weak)
+	}
+	w.markShape(d.root)
+}
+
 func (w *liveWalker) visitObj(o *Object) {
 	if !w.tick() {
 		return
@@ -546,12 +731,21 @@ func (w *liveWalker) visitObj(o *Object) {
 	w.markShape(o.shape)
 	w.markObj(o.proto)
 
-	// Unmaterialized host placeholder: o.slots on a slice placeholder carries
-	// a boxed slice header pointer with cap == 0; measure the retained Go
-	// container via hostSrc without materializing o.
-	if o.flags&flagHasLazy != 0 && o.flags&flagHostNode != 0 && o.shape != nil && o.shape.key == hostSentinelKey {
-		w.hostStack = append(w.hostStack, o.hostSrc())
-		return
+	// Host nodes retain their underlying Go container (via o.internal on maps,
+	// or o.slots with cap == 0 on arrays before a named property is added).
+	// Measure the retained Go container without materializing o. Unmaterialized
+	// placeholders can still carry o.dict (e.g., WeakMap side tables or a
+	// prototype root shape), so visit o.dict before returning.
+	if o.flags&flagHostNode != 0 {
+		if src := o.hostSrc(); src != nil {
+			w.hostStack = append(w.hostStack, src)
+		}
+		if o.flags&flagHasLazy != 0 && o.shape != nil && o.shape.key == hostSentinelKey {
+			if d := o.dict; d != nil {
+				w.visitDict(d)
+			}
+			return
+		}
 	}
 
 	if cap(o.slots) > 0 {
@@ -567,56 +761,14 @@ func (w *liveWalker) visitObj(o *Object) {
 		}
 	}
 	if d := o.dict; d != nil {
-		w.total += 96 + int64(len(d.index))*32 + int64(cap(d.entries))*int64(unsafe.Sizeof(dictEntry{})) + int64(len(d.sparse))*40
-		for i := range d.entries {
-			e := &d.entries[i]
-			if e.live {
-				w.markKey(e.key)
-				w.markValue(e.cell.value)
-			}
-		}
-		for _, c := range d.sparse {
-			w.markValue(c.value)
-		}
-		if d.weak != nil {
-			w.visitWeakSide(d.weak)
-		}
-		w.markShape(d.root)
+		w.visitDict(d)
 	}
 
 	switch x := o.internal.(type) {
 	case nil, *ArrayData, *DateData, *Realm, *pendingCompile, *lazyKeys, *textDecoder:
 		// Co-allocated or non-retaining internal payloads.
 	case *FunctionData:
-		w.markEnv(x.env)
-		w.markValue(x.thisValue)
-		w.markStr(x.name)
-		// Compiled bytecode templates (x.code, x.meta) are shared/static and skipped.
-		switch d := x.data.(type) {
-		case *boundFunc:
-			w.markObj(d.target)
-			w.total += int64(cap(d.args)) * allocValue
-			for _, a := range d.args {
-				w.markValue(a)
-			}
-		case *Object:
-			w.markObj(d)
-		case *proxyData:
-			w.markObj(d.target)
-			w.markObj(d.handler)
-		case *resolvingFns:
-			w.markObj(d.promise)
-		case *capabilityExecutor:
-			w.markValue(d.resolve)
-			w.markValue(d.reject)
-		case *finallyData:
-			w.markObj(d.onFinally)
-			w.markObj(d.c)
-		case *Value:
-			w.markValue(*d)
-		case *combineElement:
-			w.markCombineState(d.state)
-		}
+		w.visitFuncData(x)
 	case *String:
 		w.markStr(x)
 	case *primitiveWrapper:
@@ -769,51 +921,146 @@ func (w *liveWalker) visitShape(sh *Shape) {
 		int64(cap(sh.props))*int64(unsafe.Sizeof(shapeProp{}))
 	w.markKey(sh.key)
 	w.markShape(sh.parent)
+	for i := range sh.transSmall {
+		w.markKey(sh.transSmall[i].key)
+		w.markShape(sh.transSmall[i].shape)
+	}
+	for k, child := range sh.transMap {
+		w.markKey(k.key)
+		w.markShape(child)
+	}
+}
+
+// markHostMap records a Go map pointer in seenHost and reports true on first
+// visit (false when nil or already visited).
+func (w *liveWalker) markHostMap(kind uint8, hv any) bool {
+	p := reflect.ValueOf(hv).Pointer()
+	if p == 0 {
+		return false
+	}
+	if w.seenHost == nil {
+		w.seenHost = make(map[hostContainerKey]int, 8)
+	}
+	k := hostContainerKey{kind: kind, ptr: p}
+	if _, seen := w.seenHost[k]; seen {
+		return false
+	}
+	w.seenHost[k] = 0
+	return true
+}
+
+// markHostSlice records a Go slice backing-array pointer in seenHost. It
+// returns the element index to start walking from, whether this is the first
+// visit (so capacity should be charged), and whether any work remains.
+func (w *liveWalker) markHostSlice(kind uint8, ptr uintptr, length int) (start int, first bool, ok bool) {
+	if ptr == 0 {
+		return 0, false, false
+	}
+	if w.seenHost == nil {
+		w.seenHost = make(map[hostContainerKey]int, 8)
+	}
+	k := hostContainerKey{kind: kind, ptr: ptr}
+	if prev, seen := w.seenHost[k]; seen {
+		if length <= prev {
+			return 0, false, false
+		}
+		w.seenHost[k] = length
+		return prev, false, true
+	}
+	w.seenHost[k] = length
+	return 0, true, true
 }
 
 func (w *liveWalker) visitHost(hv any) {
-	if !w.tick() {
+	if hv == nil || !w.tick() {
 		return
 	}
 	switch x := hv.(type) {
 	case string:
 		w.total += allocStringHdr + int64(len(x))
 	case map[string]any:
+		if x == nil || !w.markHostMap(hostKindMapAny, hv) {
+			return
+		}
 		w.total += 48 + int64(len(x))*48
 		for k, v := range x {
 			w.total += int64(len(k))
-			w.hostStack = append(w.hostStack, v)
+			if v != nil {
+				w.hostStack = append(w.hostStack, v)
+			}
 		}
 	case []any:
-		w.total += 24 + int64(cap(x))*16
-		for _, v := range x {
-			w.hostStack = append(w.hostStack, v)
+		if cap(x) == 0 {
+			return
+		}
+		start, first, ok := w.markHostSlice(hostKindSliceAny, uintptr(unsafe.Pointer(unsafe.SliceData(x))), len(x))
+		if !ok {
+			return
+		}
+		if first {
+			w.total += 24 + int64(cap(x))*16
+		}
+		for i := start; i < len(x); i++ {
+			if x[i] != nil {
+				w.hostStack = append(w.hostStack, x[i])
+			}
 		}
 	case map[string]string:
+		if x == nil || !w.markHostMap(hostKindMapStr, hv) {
+			return
+		}
 		w.total += 48 + int64(len(x))*48
 		for k, v := range x {
 			w.total += int64(len(k)) + int64(len(v))
 		}
 	case []string:
-		w.total += 24 + int64(cap(x))*16
-		for _, s := range x {
-			w.total += int64(len(s))
+		if cap(x) == 0 {
+			return
+		}
+		start, first, ok := w.markHostSlice(hostKindSliceStr, uintptr(unsafe.Pointer(unsafe.SliceData(x))), len(x))
+		if !ok {
+			return
+		}
+		if first {
+			w.total += 24 + int64(cap(x))*16
+		}
+		for i := start; i < len(x); i++ {
+			w.total += int64(len(x[i]))
 		}
 	case map[string][]string:
+		if x == nil || !w.markHostMap(hostKindMapStrSlice, hv) {
+			return
+		}
 		w.total += 48 + int64(len(x))*48
 		for k, list := range x {
-			w.total += int64(len(k)) + 24 + int64(cap(list))*16
-			for _, s := range list {
-				w.total += int64(len(s))
+			w.total += int64(len(k))
+			if cap(list) > 0 {
+				w.hostStack = append(w.hostStack, list)
 			}
 		}
 	case []map[string]any:
-		w.total += 24 + int64(cap(x))*8
-		for _, m := range x {
-			w.hostStack = append(w.hostStack, m)
+		if cap(x) == 0 {
+			return
+		}
+		start, first, ok := w.markHostSlice(hostKindSliceMaps, uintptr(unsafe.Pointer(unsafe.SliceData(x))), len(x))
+		if !ok {
+			return
+		}
+		if first {
+			w.total += 24 + int64(cap(x))*8
+		}
+		for i := start; i < len(x); i++ {
+			if x[i] != nil {
+				w.hostStack = append(w.hostStack, x[i])
+			}
 		}
 	case []byte:
-		w.total += allocBufferBase + int64(cap(x))
+		if cap(x) == 0 {
+			return
+		}
+		if _, first, ok := w.markHostSlice(hostKindBytes, uintptr(unsafe.Pointer(unsafe.SliceData(x))), len(x)); ok && first {
+			w.total += allocBufferBase + int64(cap(x))
+		}
 	case Value:
 		w.markValue(x)
 	case *Object:

@@ -34,6 +34,8 @@ const (
 	natMaxInsts = 512
 	// natMaxUnroll bounds unrolling of bounded variable repetitions {min,max}.
 	natMaxUnroll = 64
+	// natMaxUnrollLits bounds total literal storage produced by repeat unrolling.
+	natMaxUnrollLits = 2048
 	// natMaxScratchBytes is the 1 MiB total per-matcher scratch budget, split
 	// between the visited bitset (768 KiB) and the backtrack stack (256 KiB).
 	natMaxScratchBytes = 1 << 20
@@ -86,6 +88,9 @@ type natProg struct {
 	first         int32  // first-char set index, or -1
 	firstByte     int16  // single ASCII byte of first, or -1
 	firstLitASCII string // leading ASCII literal from start of match (for SIMD skip)
+	firstLitOff   int32  // offset in lits of leading literal (for Two-Way UTF-16 skip)
+	firstLitLen   int32  // length in code units of leading literal, or 0
+	firstLitHigh  bool   // true if leading literal contains any unit >= 0x80
 }
 
 func (s *btSet) hasASCII(b byte) bool {
@@ -120,7 +125,7 @@ func compileNat(ast *reAST, flags regexpFlags) *natProg {
 		}
 	}
 	c.assignVisits()
-	c.extractFirstLitASCII()
+	c.extractFirstLit()
 	return c.p
 }
 
@@ -340,7 +345,8 @@ func (c *natCompiler) repeat(n *reNode) {
 		for range n.Min - 1 {
 			c.node(body)
 			c.flushLit()
-			if c.abort {
+			if c.abort || len(c.p.lits) > natMaxUnrollLits {
+				c.abort = true
 				return
 			}
 		}
@@ -365,7 +371,8 @@ func (c *natCompiler) repeat(n *reNode) {
 	for range n.Min {
 		c.node(body)
 		c.flushLit()
-		if c.abort {
+		if c.abort || (n.Max > 1 && len(c.p.lits) > natMaxUnrollLits) {
+			c.abort = true
 			return
 		}
 	}
@@ -379,7 +386,8 @@ func (c *natCompiler) repeat(n *reNode) {
 		splits = append(splits, s)
 		c.node(body)
 		c.flushLit()
-		if c.abort {
+		if c.abort || len(c.p.lits) > natMaxUnrollLits {
+			c.abort = true
 			return
 		}
 	}
@@ -450,24 +458,35 @@ func (c *natCompiler) assignVisits() {
 	c.p.numVisit = int(id)
 }
 
-// extractFirstLitASCII finds a leading ASCII literal (skipping only leading
-// natSave instructions) so unanchored ASCII searches can skip with SIMD
-// strings.Index.
-func (c *natCompiler) extractFirstLitASCII() {
+// extractFirstLit finds a leading literal (skipping leading zero-width
+// instructions) so unanchored searches can skip in O(n+m) linear time via SIMD
+// strings.Index on ASCII subjects and Two-Way indexUnits on UTF-16 subjects.
+func (c *natCompiler) extractFirstLit() {
 	insts := c.p.insts
 	i := 0
-	for i < len(insts) && insts[i].op == natSave {
-		i++
+	for i < len(insts) {
+		switch insts[i].op {
+		case natSave, natBegin, natWordB, natNotWordB:
+			i++
+			continue
+		}
+		break
 	}
 	if i >= len(insts) || insts[i].op != natLit {
 		return
 	}
-	lit := c.p.lits[insts[i].a : insts[i].a+insts[i].b]
-	b := make([]byte, len(lit))
-	for j, u := range lit {
+	off, n := insts[i].a, insts[i].b
+	lit := c.p.lits[off : off+n]
+	c.p.firstLitOff = off
+	c.p.firstLitLen = n
+	for _, u := range lit {
 		if u >= 0x80 {
+			c.p.firstLitHigh = true
 			return
 		}
+	}
+	b := make([]byte, len(lit))
+	for j, u := range lit {
 		b[j] = byte(u)
 	}
 	c.p.firstLitASCII = string(b)
@@ -639,13 +658,38 @@ func (p *natProg) search(r *Realm, in *btInput, start int, sticky, wantCaps bool
 	}()
 
 	for s := start; s <= in.n; {
-		if !sticky {
-			if !in.wide && p.firstLitASCII != "" {
-				idx := strings.Index(in.s[s:], p.firstLitASCII)
-				if idx < 0 {
-					return false, 0, 0, true, nil
+		if !sticky && !p.anchored {
+			if p.firstLitLen > 0 {
+				if !in.wide {
+					if p.firstLitHigh {
+						return false, 0, 0, true, nil
+					}
+					idx := strings.Index(in.s[s:], p.firstLitASCII)
+					if idx < 0 {
+						return false, 0, 0, true, nil
+					}
+					s += idx
+					if err := m.tick(idx + int(p.firstLitLen)); err != nil {
+						return false, 0, 0, true, err
+					}
+				} else {
+					if in.n-s < int(p.firstLitLen) {
+						return false, 0, 0, true, nil
+					}
+					var idx int
+					if !p.firstLitHigh {
+						idx = indexUnitsASCII(in.u[s:], p.firstLitASCII)
+					} else {
+						idx = indexUnits(in.u[s:], p.lits[p.firstLitOff:p.firstLitOff+p.firstLitLen])
+					}
+					if idx < 0 {
+						return false, 0, 0, true, nil
+					}
+					s += idx
+					if err := m.tick(idx + int(p.firstLitLen)); err != nil {
+						return false, 0, 0, true, err
+					}
 				}
-				s += idx
 			} else if !in.wide && p.firstByte >= 0 {
 				idx := strings.IndexByte(in.s[s:], byte(p.firstByte))
 				if idx < 0 {
@@ -787,23 +831,76 @@ func (m *natMachine) run(p *natProg, in *btInput, base, start int, wantCaps bool
 					ok = false
 				} else if !in.wide {
 					seg := in.s[pos : pos+n]
-					for i := range n {
-						if uint16(seg[i]) != lit[i] {
-							ok = false
-							break
+					if n <= natCheckInterval {
+						compared := n
+						for i := range n {
+							if uint16(seg[i]) != lit[i] {
+								ok = false
+								compared = i + 1
+								break
+							}
+						}
+						m.budget -= compared
+					} else {
+						for baseI := 0; baseI < n; baseI += natCheckInterval {
+							endI := min(baseI+natCheckInterval, n)
+							compared := endI - baseI
+							for i := baseI; i < endI; i++ {
+								if uint16(seg[i]) != lit[i] {
+									ok = false
+									compared = i - baseI + 1
+									break
+								}
+							}
+							if !ok {
+								m.budget -= compared
+								break
+							}
+							if err := m.tick(compared); err != nil {
+								return false, err
+							}
 						}
 					}
 				} else {
 					seg := in.u[pos : pos+n]
-					for i := range n {
-						if seg[i] != lit[i] {
-							ok = false
-							break
+					if n <= natCheckInterval {
+						compared := n
+						for i := range n {
+							if seg[i] != lit[i] {
+								ok = false
+								compared = i + 1
+								break
+							}
+						}
+						m.budget -= compared
+					} else {
+						for baseI := 0; baseI < n; baseI += natCheckInterval {
+							endI := min(baseI+natCheckInterval, n)
+							compared := endI - baseI
+							for i := baseI; i < endI; i++ {
+								if seg[i] != lit[i] {
+									ok = false
+									compared = i - baseI + 1
+									break
+								}
+							}
+							if !ok {
+								m.budget -= compared
+								break
+							}
+							if err := m.tick(compared); err != nil {
+								return false, err
+							}
 						}
 					}
 				}
 				if ok {
 					pos += n
+				}
+				if m.budget <= 0 {
+					if err := m.tick(0); err != nil {
+						return false, err
+					}
 				}
 				pc++
 			case natChar:

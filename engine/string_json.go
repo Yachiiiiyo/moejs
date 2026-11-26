@@ -136,6 +136,14 @@ func (js *jsonStringifier) quoteASCII(str string) error {
 	for base := 0; base < len(str); base += interruptStride {
 		end := min(base+interruptStride, len(str))
 		if base > 0 {
+			if err := sb.checkLength(js.r); err != nil {
+				return err
+			}
+			if js.hasOutputBound() {
+				if err := js.boundOutput(); err != nil {
+					return err
+				}
+			}
 			if err := js.r.CheckInterrupt(); err != nil {
 				return err
 			}
@@ -157,8 +165,20 @@ func (js *jsonStringifier) quoteUTF16(u []uint16) error {
 	sb := &js.sb
 	run := 0
 	for i := 0; i < len(u); i++ {
-		if err := interruptEvery(js.r, int64(i)); err != nil {
-			return err
+		if i&4095 == 0 {
+			if i > 0 {
+				if err := sb.checkLength(js.r); err != nil {
+					return err
+				}
+				if js.hasOutputBound() {
+					if err := js.boundOutput(); err != nil {
+						return err
+					}
+				}
+			}
+			if err := js.r.CheckInterrupt(); err != nil {
+				return err
+			}
 		}
 		c := u[i]
 		if c >= 0x20 && c != '"' && c != '\\' && (c < 0xD800 || c >= 0xE000) {
@@ -188,11 +208,38 @@ func (js *jsonStringifier) quoteUTF16(u []uint16) error {
 // into sb.b, which a raw stringifier always has (AppendJSON).
 func (js *jsonStringifier) quoteUTF8(u []uint16) error {
 	sb := &js.sb
-	b := slices.Grow(sb.b, len(u)+len(u)/2+1)
+	grow := len(u) + len(u)/2 + 1
+	if js.r.resultMax > 0 && int64(grow) > js.r.resultMax-int64(len(sb.b))+1 {
+		rem := js.r.resultMax - int64(len(sb.b)) + 1
+		if rem < int64(len(u)+1) {
+			rem = int64(len(u) + 1)
+		}
+		grow = int(rem)
+	}
+	if js.r.allocMax > 0 && int64(grow) > js.r.allocMax-int64(len(sb.b))+1 {
+		rem := js.r.allocMax - int64(len(sb.b)) + 1
+		if rem < int64(len(u)+1) {
+			rem = int64(len(u) + 1)
+		}
+		grow = int(rem)
+	}
+	b := slices.Grow(sb.b, grow)
 	for i := 0; i < len(u); i++ {
-		if err := interruptEvery(js.r, int64(i)); err != nil {
+		if i&4095 == 0 {
 			sb.b = b
-			return err
+			if i > 0 {
+				if err := sb.checkLength(js.r); err != nil {
+					return err
+				}
+				if js.hasOutputBound() {
+					if err := js.boundOutput(); err != nil {
+						return err
+					}
+				}
+			}
+			if err := js.r.CheckInterrupt(); err != nil {
+				return err
+			}
 		}
 		switch c := u[i]; {
 		case c < 0x80:
@@ -231,6 +278,14 @@ func (js *jsonStringifier) serialize(v Value) (ok bool, err error) {
 	if ok, err = js.write(rv); err != nil || !ok {
 		js.r.callDepth = depth // the levels an error leaves entered (push)
 		return false, err
+	}
+	if err = js.sb.checkLength(js.r); err != nil {
+		return false, err
+	}
+	if js.hasOutputBound() {
+		if err = js.boundOutput(); err != nil {
+			return false, err
+		}
 	}
 	return true, nil
 }
@@ -322,5 +377,58 @@ func (r *Realm) JSONParseGoString(text string) (Value, error) {
 	if isASCII(text) || utf8.ValidString(text) {
 		return p.parseText(text)
 	}
-	return p.parse(FromGoString(text))
+	clean, err := sanitizeUTF8(r, text)
+	if err != nil {
+		return Undefined(), err
+	}
+	return p.parseText(clean)
+}
+
+// sanitizeUTF8 replaces each invalid UTF-8 byte in text with U+FFFD (matching
+// Go's range / FromGoString semantics) while charging the realm's allocation
+// budget before allocating the sanitized copy.
+func sanitizeUTF8(r *Realm, text string) (string, error) {
+	// Each invalid byte (1 byte) becomes U+FFFD (3 bytes), so the sanitized
+	// string is always at least len(text) bytes. Reject huge inputs before
+	// scanning when len(text) alone already exceeds the remaining budget.
+	if r.allocMax > 0 && int64(len(text)) > r.allocMax-r.allocUsed {
+		if err := r.charge(int64(len(text))); err != nil {
+			return "", err
+		}
+	}
+	extra := 0
+	for i := 0; i < len(text); {
+		if text[i] < 0x80 {
+			i++
+			continue
+		}
+		rn, w := utf8.DecodeRuneInString(text[i:])
+		if rn == utf8.RuneError && w == 1 {
+			extra += 2
+		}
+		i += w
+	}
+	outLen := len(text) + extra
+	if err := r.charge(int64(outLen)); err != nil {
+		return "", err
+	}
+	b := make([]byte, 0, outLen)
+	run := 0
+	for i := 0; i < len(text); {
+		if text[i] < 0x80 {
+			i++
+			continue
+		}
+		rn, w := utf8.DecodeRuneInString(text[i:])
+		if rn == utf8.RuneError && w == 1 {
+			b = append(b, text[run:i]...)
+			b = append(b, "\uFFFD"...)
+			i++
+			run = i
+			continue
+		}
+		i += w
+	}
+	b = append(b, text[run:]...)
+	return bytesToString(b), nil
 }

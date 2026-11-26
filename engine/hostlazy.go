@@ -277,9 +277,15 @@ func (h *hostHeap) str(g string) *String {
 	initHostString(s, g)
 	if s.kind == strASCII {
 		h.strs[slot] = s
-	}
-	if h.r.allocMax > 0 && s.kind == strLazy {
-		h.r.chargeNote(s.lazyDecodedCost())
+		if h.r.allocMax > 0 {
+			h.r.chargeNote(allocStringHdr + int64(len(g)))
+		}
+	} else if h.r.allocMax > 0 {
+		if s.kind == strLazy {
+			h.r.chargeNote(s.lazyDecodedCost())
+		} else {
+			h.r.chargeNote(allocStringHdr + int64(s.n)*2)
+		}
 	}
 	return s
 }
@@ -350,6 +356,7 @@ func (r *Realm) hostRoot(v any) (Value, bool) {
 	if h.touched && r.callDepth == 0 {
 		h.seal()
 	}
+	r.chargeNote(allocObjectBase + int64(n)*allocValue)
 	if slice != 0 {
 		return ObjectValue(h.sliceNode(h.rootArray(), v, slice, n)), true
 	}
@@ -378,6 +385,7 @@ func (h *hostHeap) child(v any) (Value, error) {
 		if len(x) == 0 {
 			return h.emptyObject(), nil
 		}
+		h.r.chargeNote(allocObjectBase + int64(len(x))*allocValue)
 		return ObjectValue(h.mapNode(h.object(), v)), nil
 	case map[string][]string:
 		if x == nil {
@@ -386,6 +394,7 @@ func (h *hostHeap) child(v any) (Value, error) {
 		if len(x) == 0 {
 			return h.emptyObject(), nil
 		}
+		h.r.chargeNote(allocObjectBase + int64(len(x))*allocValue)
 		return ObjectValue(h.mapNode(h.object(), v)), nil
 	case []string:
 		return h.sliceChild(v, hostSliceString, len(x)), nil
@@ -404,6 +413,7 @@ func (h *hostHeap) mapChild(m map[string]any) Value {
 	if len(m) == 0 {
 		return h.emptyObject()
 	}
+	h.r.chargeNote(allocObjectBase + int64(len(m))*allocValue)
 	return ObjectValue(h.mapNode(h.object(), m))
 }
 
@@ -411,20 +421,30 @@ func (h *hostHeap) mapChild(m map[string]any) Value {
 func (h *hostHeap) sliceChild(v any, kind uint8, n int) Value {
 	a := h.array()
 	if n == 0 {
+		h.r.chargeNote(allocObjectBase)
 		return ObjectValue(h.r.initArray(a, nil, 0))
 	}
+	h.r.chargeNote(allocObjectBase + int64(n)*allocValue)
 	return ObjectValue(h.sliceNode(a, v, kind, n))
 }
 
 func (h *hostHeap) emptyObject() Value {
+	h.r.chargeNote(allocObjectBase)
 	return ObjectValue(initObject(h.object(), ClassObject, h.r.plainRoot))
 }
 
 // stringArray converts a []string value of a map[string][]string eagerly:
 // boxing the slice for a placeholder would cost an allocation per entry.
 func (h *hostHeap) stringArray(list []string) Value {
+	if h.r.charge(allocObjectBase+int64(len(list))*allocValue) != nil {
+		return ObjectValue(h.r.initArray(h.array(), nil, 0))
+	}
 	items := h.valueSlice(len(list))
 	for i, s := range list {
+		if h.r.allocMax > 0 && h.r.Interrupted() {
+			items = items[:i]
+			break
+		}
 		items[i] = StringValue(h.str(s))
 	}
 	return ObjectValue(h.r.initArray(h.array(), items, uint32(len(items))))
@@ -526,9 +546,16 @@ func (h *hostHeap) materializeArray(o *Object) {
 	}
 	switch x := o.hostSrc().(type) {
 	case []any:
+		if h.r.charge(int64(len(x))*allocValue) != nil {
+			return
+		}
 		items := h.valueSlice(len(x))
 		o.elements = items
 		for i, e := range x {
+			if h.r.allocMax > 0 && h.r.Interrupted() {
+				o.elements = items[:i]
+				return
+			}
 			v, err := h.child(e)
 			if err != nil {
 				items[i] = Hole()
@@ -538,14 +565,28 @@ func (h *hostHeap) materializeArray(o *Object) {
 			items[i] = v
 		}
 	case []map[string]any:
+		if h.r.charge(int64(len(x))*allocValue) != nil {
+			return
+		}
 		items := h.valueSlice(len(x))
 		for i, m := range x {
+			if h.r.allocMax > 0 && h.r.Interrupted() {
+				o.elements = items[:i]
+				return
+			}
 			items[i] = h.mapChild(m)
 		}
 		o.elements = items
 	case []string:
+		if h.r.charge(int64(len(x))*allocValue) != nil {
+			return
+		}
 		items := h.valueSlice(len(x))
 		for i, s := range x {
+			if h.r.allocMax > 0 && h.r.Interrupted() {
+				o.elements = items[:i]
+				return
+			}
 			items[i] = StringValue(h.str(s))
 		}
 		o.elements = items
@@ -578,6 +619,17 @@ func (hostConvList) conv(h *hostHeap, v []string) (Value, error) { return h.stri
 // maxShapeProps, in a dictionary, canonical array indices as elements.
 func materializeMap[V any, C hostConv[V]](h *hostHeap, o *Object, m map[string]V, scratch *[]hostPair[V], c C) {
 	r := h.r
+	root := r.rootShapeFor(o.proto)
+	o.shape = root
+	var cost int64
+	if len(m) > maxShapeProps {
+		cost = int64(len(m)) * allocMapEntry
+	} else {
+		cost = int64(len(m)) * allocValue
+	}
+	if r.charge(cost) != nil {
+		return
+	}
 	pairs := (*scratch)[:0]
 	if cap(pairs) < len(m) {
 		pairs = make([]hostPair[V], 0, max(len(m), initialPairs))
@@ -609,8 +661,6 @@ func materializeMap[V any, C hostConv[V]](h *hostHeap, o *Object, m map[string]V
 			hash = (hash ^ 0xFF) * 1099511628211
 		}
 	}
-	root := r.rootShapeFor(o.proto)
-	o.shape = root
 	if len(named) > maxShapeProps {
 		// Past what a shape holds: a dictionary from the start.
 		d := o.dict
@@ -621,6 +671,9 @@ func materializeMap[V any, C hostConv[V]](h *hostHeap, o *Object, m map[string]V
 		d.index = make(map[PropertyKey]int32, len(named))
 		d.entries = make([]dictEntry, 0, len(named))
 		for i := range named {
+			if r.allocMax > 0 && r.Interrupted() {
+				break
+			}
 			d.add(StringKey(r.InternGoString(named[i].k)), h.cellOf(c.conv(h, named[i].v)))
 		}
 		if len(d.index) != len(d.entries) {
@@ -632,6 +685,10 @@ func materializeMap[V any, C hostConv[V]](h *hostHeap, o *Object, m map[string]V
 	} else if len(named) > 0 {
 		slots := h.valueSlice(len(named))
 		for i := range named {
+			if r.allocMax > 0 && r.Interrupted() {
+				slots = nil
+				break
+			}
 			v, err := c.conv(h, named[i].v)
 			if err != nil {
 				// The all-data host shape cannot describe the throwing
@@ -641,6 +698,9 @@ func materializeMap[V any, C hostConv[V]](h *hostHeap, o *Object, m map[string]V
 				}
 				o.addHostNamed(r, named[i].k, h.cellOf(v, err))
 				for j := i + 1; j < len(named); j++ {
+					if r.allocMax > 0 && r.Interrupted() {
+						break
+					}
 					o.addHostNamed(r, named[j].k, h.cellOf(c.conv(h, named[j].v)))
 				}
 				slots = nil
@@ -663,6 +723,9 @@ func materializeMap[V any, C hostConv[V]](h *hostHeap, o *Object, m map[string]V
 		}
 	}
 	for _, p := range pairs[len(named):] {
+		if r.allocMax > 0 && r.Interrupted() {
+			break
+		}
 		idx, _ := parseArrayIndex(p.k)
 		o.addIndex(r, idx, h.cellOf(c.conv(h, p.v)))
 	}

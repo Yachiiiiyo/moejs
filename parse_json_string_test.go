@@ -81,6 +81,63 @@ func TestParseJSONStringAllocBudget(t *testing.T) {
 	out, err := rt.ToGo(v)
 	require.NoError(t, err)
 	assert.Equal(t, map[string]any{"ok": true}, out)
+
+	// Invalid UTF-8 in ParseJSONString and ParseJSON must not bypass MaxAllocBytes.
+	bigBad := `"` + strings.Repeat("a", 2<<20) + "\xff\""
+	_, err = rt.ParseJSONString(bigBad)
+	require.ErrorIs(t, err, moejs.ErrAllocLimit)
+	require.False(t, rt.Realm().Interrupted())
+
+	_, err = rt.ParseJSON([]byte(bigBad))
+	require.ErrorIs(t, err, moejs.ErrAllocLimit)
+	require.False(t, rt.Realm().Interrupted())
+
+	// Expansion of invalid bytes (each 1 byte -> 3-byte U+FFFD) is also charged.
+	expandBad := `"` + strings.Repeat("\xff", 30_000) + `"` // 30 KB input -> 90 KB sanitized > 64 KiB
+	_, err = rt.ParseJSONString(expandBad)
+	require.ErrorIs(t, err, moejs.ErrAllocLimit)
+	require.False(t, rt.Realm().Interrupted())
+}
+
+func TestAppendJSONTopLevelAndFinalStringLimits(t *testing.T) {
+	// MaxResultBytes must catch a top-level or final large string (lazy or ASCII).
+	rt := moejs.NewRuntime(moejs.Options{MaxResultBytes: 1024})
+	bigUTF8 := moejs.String(strings.Repeat("中", 10_000))
+	_, err := rt.AppendJSON(nil, bigUTF8)
+	require.ErrorIs(t, err, moejs.ErrResultTooLarge)
+
+	bigObj, err := rt.FromGo(map[string]any{"a": strings.Repeat("x", 2000)})
+	require.NoError(t, err)
+	_, err = rt.AppendJSON(nil, bigObj)
+	require.ErrorIs(t, err, moejs.ErrResultTooLarge)
+
+	// MaxAllocBytes must catch top-level lazy UTF-8 stringify and AppendJSON.
+	rtAlloc := moejs.NewRuntime(moejs.Options{MaxAllocBytes: 64 << 10})
+	hugeUTF8 := moejs.String(strings.Repeat("中", 50_000)) // 150 KB UTF-8 / 100 KB UTF-16
+	_, err = rtAlloc.AppendJSON(nil, hugeUTF8)
+	require.ErrorIs(t, err, moejs.ErrAllocLimit)
+	require.False(t, rtAlloc.Realm().Interrupted())
+
+	// MaxResultNodes rollback on hostNode give-up must not cause false ErrResultTooLarge.
+	rtNodes := moejs.NewRuntime(moejs.Options{MaxResultNodes: 10})
+	hostVal, err := rtNodes.FromGo(map[string]any{
+		"a": []any{1, 2, 3, 4, 5},
+		"z": map[string]any{"toJSON": "x"},
+	})
+	require.NoError(t, err)
+	got, err := rtNodes.AppendJSON(nil, hostVal)
+	require.NoError(t, err)
+	assert.Equal(t, `{"a":[1,2,3,4,5],"z":{"toJSON":"x"}}`, string(got))
+
+	// A tighter node limit must still enforce ErrResultTooLarge.
+	rtNodesTight := moejs.NewRuntime(moejs.Options{MaxResultNodes: 5})
+	hostVal2, err := rtNodesTight.FromGo(map[string]any{
+		"a": []any{1, 2, 3, 4, 5},
+		"z": map[string]any{"toJSON": "x"},
+	})
+	require.NoError(t, err)
+	_, err = rtNodesTight.AppendJSON(nil, hostVal2)
+	require.ErrorIs(t, err, moejs.ErrResultTooLarge)
 }
 
 func TestMoEJSStringLazyPassThrough(t *testing.T) {

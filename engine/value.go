@@ -84,6 +84,17 @@ func (v Value) IsArrayIndex() (uint32, bool) {
 	return u, true
 }
 
+// IsUint8Array reports whether v is a Uint8Array (even if its backing buffer
+// is detached or the view is out-of-bounds). It returns false for
+// Uint8ClampedArray, other TypedArray kinds, ArrayBuffer, DataView, and
+// non-object values.
+func (v Value) IsUint8Array() bool {
+	if !v.IsObject() {
+		return false
+	}
+	return v.AsObject().IsUint8Array()
+}
+
 // Uint8ArrayBytes returns the viewed byte slice without copying when v is a
 // non-detached, in-bounds Uint8Array. For any other value (including other
 // TypedArray kinds, ArrayBuffer, DataView, or detached/out-of-bounds views),

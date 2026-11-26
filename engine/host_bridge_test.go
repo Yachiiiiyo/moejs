@@ -132,8 +132,11 @@ func TestUint8ArrayHostBridge(t *testing.T) {
 
 			// Create Uint8Array BEFORE JS ever touches Uint8Array/ArrayBuffer (tests lateBinary init).
 			raw := []byte{1, 2, 3, 4, 5}
-			u8Obj := r.NewUint8Array(raw)
+			u8Obj, err := r.NewUint8Array(raw)
+			require.NoError(t, err)
 			u8Val := engine.ObjectValue(u8Obj)
+			assert.True(t, u8Obj.IsUint8Array())
+			assert.True(t, u8Val.IsUint8Array())
 
 			// Zero-copy read from both *Object and Value.
 			b1, ok := u8Obj.Uint8ArrayBytes()
@@ -171,7 +174,12 @@ func TestUint8ArrayHostBridge(t *testing.T) {
 			assert.Same(t, &raw[1], &subBytes[0])
 
 			// nil and 0-length Uint8Array return non-nil empty []byte{} and true.
-			for _, empty := range []*engine.Object{r.NewUint8Array(nil), r.NewUint8Array([]byte{})} {
+			e1, err := r.NewUint8Array(nil)
+			require.NoError(t, err)
+			e2, err := r.NewUint8Array([]byte{})
+			require.NoError(t, err)
+			for _, empty := range []*engine.Object{e1, e2} {
+				assert.True(t, empty.IsUint8Array())
 				eb, ok := empty.Uint8ArrayBytes()
 				require.True(t, ok)
 				assert.NotNil(t, eb)
@@ -205,6 +213,7 @@ func TestUint8ArrayHostBridge(t *testing.T) {
 			for _, tc := range otherCases {
 				v, err := evalScriptInRealm(t, r, tc.expr)
 				require.NoError(t, err, tc.expr)
+				assert.False(t, v.IsUint8Array(), "IsUint8Array must be false for %s", tc.expr)
 				b, ok := v.Uint8ArrayBytes()
 				assert.False(t, ok, "Uint8ArrayBytes must be false for %s", tc.expr)
 				assert.Nil(t, b)
@@ -217,6 +226,7 @@ func TestUint8ArrayHostBridge(t *testing.T) {
 
 			// Non-binary values return false.
 			var nilObj *engine.Object
+			assert.False(t, nilObj.IsUint8Array())
 			_, ok = nilObj.Uint8ArrayBytes()
 			assert.False(t, ok)
 			_, ok = nilObj.BytesView()
@@ -229,19 +239,21 @@ func TestUint8ArrayHostBridge(t *testing.T) {
 				engine.ObjectValue(r.NewObject()),
 				engine.ObjectValue(r.NewArray()),
 			} {
+				assert.False(t, v.IsUint8Array())
 				_, ok := v.Uint8ArrayBytes()
 				assert.False(t, ok)
 				_, ok = v.BytesView()
 				assert.False(t, ok)
 			}
 
-			// Detached ArrayBuffer and views return nil, false.
+			// Detached ArrayBuffer and views return nil, false for bytes, while IsUint8Array stays true for detU8.
 			detBuf, err := evalScriptInRealm(t, r, `var detAB = new ArrayBuffer(8); var detU8 = new Uint8Array(detAB); var detDV = new DataView(detAB); detAB`)
 			require.NoError(t, err)
 			require.NoError(t, r.DetachArrayBuffer(detBuf))
 			for _, name := range []string{"detAB", "detU8", "detDV"} {
 				v, err := r.Global.GetProp(r, r.KeyFromGoString(name))
 				require.NoError(t, err)
+				assert.Equal(t, name == "detU8", v.IsUint8Array(), "detached %s IsUint8Array", name)
 				_, ok := v.Uint8ArrayBytes()
 				assert.False(t, ok, "detached %s Uint8ArrayBytes", name)
 				_, ok = v.BytesView()
@@ -267,6 +279,7 @@ func TestUint8ArrayHostBridge(t *testing.T) {
 			// Shrink to 2: fixedView is OOB, trackView & trackDV are valid 0-length.
 			_, err = evalScriptInRealm(t, r, `rab.resize(2);`)
 			require.NoError(t, err)
+			assert.True(t, fv.IsUint8Array(), "OOB Uint8Array must still report IsUint8Array() == true")
 			_, ok = fv.Uint8ArrayBytes()
 			assert.False(t, ok)
 			_, ok = fv.BytesView()
@@ -284,6 +297,8 @@ func TestUint8ArrayHostBridge(t *testing.T) {
 			// Shrink to 1: trackView and trackDV are now OOB too.
 			_, err = evalScriptInRealm(t, r, `rab.resize(1);`)
 			require.NoError(t, err)
+			assert.True(t, tv.IsUint8Array())
+			assert.False(t, tdv.IsUint8Array())
 			_, ok = tv.Uint8ArrayBytes()
 			assert.False(t, ok)
 			_, ok = tv.BytesView()
@@ -293,7 +308,9 @@ func TestUint8ArrayHostBridge(t *testing.T) {
 
 			// MaxAllocBytes charging on NewUint8Array.
 			r.SetAllocBudget(1024)
-			_ = r.NewUint8Array(make([]byte, 2048))
+			overObj, err := r.NewUint8Array(make([]byte, 2048))
+			assert.Nil(t, overObj)
+			require.ErrorIs(t, err, engine.ErrAllocLimit)
 			assert.Greater(t, r.AllocatedBytes(), int64(2048))
 			assert.True(t, r.Interrupted())
 			r.SetAllocBudget(0)
@@ -446,16 +463,18 @@ func TestObjectTemplate(t *testing.T) {
 		}
 		t.Run(mode, func(t *testing.T) {
 			r := engine.NewRealmWith(engine.RealmOptions{SharedIntrinsics: shared})
-			o1 := r.NewObjectFrom(tpl,
+			o1, err := r.NewObjectFrom(tpl,
 				engine.StringValue(engine.FromGoString("m1")),
 				engine.StringValue(engine.FromGoString("user")),
 				engine.StringValue(engine.FromGoString("hello")),
 				engine.IntValue(99),
 			)
-			o2 := r.NewObjectFrom(tpl,
+			require.NoError(t, err)
+			o2, err := r.NewObjectFrom(tpl,
 				engine.StringValue(engine.FromGoString("m2")),
 				engine.StringValue(engine.FromGoString("assistant")),
 			)
+			require.NoError(t, err)
 			assert.Same(t, o1.Shape(), o2.Shape(), "objects from same template share one shape")
 			assert.False(t, o1.IsDictionaryMode())
 
@@ -476,7 +495,8 @@ func TestObjectTemplate(t *testing.T) {
 			assert.Equal(t, "id,role,content,score|m1|user|hello|99|m2|assistant|undefined|undefined|true|true|true|true|true|true", v.String())
 
 			// Extra values beyond len(keys) are ignored cleanly.
-			o3 := r.NewObjectFrom(tpl, engine.IntValue(1), engine.IntValue(2), engine.IntValue(3), engine.IntValue(4), engine.IntValue(5))
+			o3, err := r.NewObjectFrom(tpl, engine.IntValue(1), engine.IntValue(2), engine.IntValue(3), engine.IntValue(4), engine.IntValue(5))
+			require.NoError(t, err)
 			assert.Same(t, o1.Shape(), o3.Shape())
 
 			// Mutating a template object later (add/delete) works normally.
@@ -494,18 +514,23 @@ func TestObjectTemplate(t *testing.T) {
 					vals[i] = engine.IntValue(i)
 				}
 				nt := engine.NewObjectTemplate(keys...)
-				_ = r.NewObjectFrom(nt, vals...) // warmup shape cache
+				_, err := r.NewObjectFrom(nt, vals...) // warmup shape cache
+				require.NoError(t, err)
 				allocs := testing.AllocsPerRun(50, func() {
-					_ = r.NewObjectFrom(nt, vals...)
+					_, _ = r.NewObjectFrom(nt, vals...)
 				})
 				assert.LessOrEqual(t, allocs, 1.0, "mode=%s n=%d expected 1 alloc per NewObjectFrom", mode, n)
 			}
 
 			// Budget charging.
 			r.SetAllocBudget(256)
+			var lastErr error
 			for range 10 {
-				_ = r.NewObjectFrom(tpl, engine.IntValue(1), engine.IntValue(2))
+				if _, err := r.NewObjectFrom(tpl, engine.IntValue(1), engine.IntValue(2)); err != nil {
+					lastErr = err
+				}
 			}
+			require.ErrorIs(t, lastErr, engine.ErrAllocLimit)
 			assert.True(t, r.Interrupted())
 			r.SetAllocBudget(0)
 			r.ClearInterrupt()
@@ -516,14 +541,17 @@ func TestObjectTemplate(t *testing.T) {
 		r := engine.NewRealmWith(engine.RealmOptions{SharedIntrinsics: true})
 
 		// nil and empty.
-		oNil := r.NewObjectFrom(nil, engine.IntValue(1))
+		oNil, err := r.NewObjectFrom(nil, engine.IntValue(1))
+		require.NoError(t, err)
 		assert.Empty(t, oNil.OwnPropertyKeys())
-		oEmpty := r.NewObjectFrom(engine.NewObjectTemplate(), engine.IntValue(1))
+		oEmpty, err := r.NewObjectFrom(engine.NewObjectTemplate(), engine.IntValue(1))
+		require.NoError(t, err)
 		assert.Empty(t, oEmpty.OwnPropertyKeys())
 
 		// Non-ASCII UTF-8 keys.
 		uniTpl := engine.NewObjectTemplate("名称", "emoji😀")
-		oUni := r.NewObjectFrom(uniTpl, engine.IntValue(1), engine.IntValue(2))
+		oUni, err := r.NewObjectFrom(uniTpl, engine.IntValue(1), engine.IntValue(2))
+		require.NoError(t, err)
 		require.NoError(t, r.Global.SetProp(r, r.KeyFromGoString("oUni"), engine.ObjectValue(oUni)))
 		v, err := evalScriptInRealm(t, r, `[oUni["名称"], oUni["emoji😀"], Object.keys(oUni).join(",")].join("|")`)
 		require.NoError(t, err)
@@ -531,7 +559,8 @@ func TestObjectTemplate(t *testing.T) {
 
 		// Duplicate keys: later value wins, first insertion order preserved.
 		dupTpl := engine.NewObjectTemplate("a", "b", "a")
-		oDup := r.NewObjectFrom(dupTpl, engine.IntValue(1), engine.IntValue(2), engine.IntValue(3))
+		oDup, err := r.NewObjectFrom(dupTpl, engine.IntValue(1), engine.IntValue(2), engine.IntValue(3))
+		require.NoError(t, err)
 		require.NoError(t, r.Global.SetProp(r, r.KeyFromGoString("oDup"), engine.ObjectValue(oDup)))
 		v, err = evalScriptInRealm(t, r, `[oDup.a, oDup.b, Object.keys(oDup).join(",")].join("|")`)
 		require.NoError(t, err)
@@ -539,7 +568,8 @@ func TestObjectTemplate(t *testing.T) {
 
 		// Array index key: stored in indexed elements, not shape.
 		idxTpl := engine.NewObjectTemplate("b", "0", "a")
-		oIdx := r.NewObjectFrom(idxTpl, engine.IntValue(10), engine.IntValue(20), engine.IntValue(30))
+		oIdx, err := r.NewObjectFrom(idxTpl, engine.IntValue(10), engine.IntValue(20), engine.IntValue(30))
+		require.NoError(t, err)
 		require.NoError(t, r.Global.SetProp(r, r.KeyFromGoString("oIdx"), engine.ObjectValue(oIdx)))
 		v, err = evalScriptInRealm(t, r, `[oIdx[0], oIdx.b, oIdx.a, Object.keys(oIdx).join(",")].join("|")`)
 		require.NoError(t, err)
@@ -553,7 +583,8 @@ func TestObjectTemplate(t *testing.T) {
 			wideVals[i] = engine.IntValue(i)
 		}
 		wideTpl := engine.NewObjectTemplate(wideKeys...)
-		oWide := r.NewObjectFrom(wideTpl, wideVals...)
+		oWide, err := r.NewObjectFrom(wideTpl, wideVals...)
+		require.NoError(t, err)
 		assert.True(t, oWide.IsDictionaryMode())
 		val69, err := oWide.GetProp(r, r.KeyFromGoString("w69"))
 		require.NoError(t, err)
@@ -570,12 +601,16 @@ func TestObjectTemplate(t *testing.T) {
 				shared := id%2 == 0
 				r := engine.NewRealmWith(engine.RealmOptions{SharedIntrinsics: shared})
 				for i := range 200 {
-					o := r.NewObjectFrom(sharedTpl,
+					o, err := r.NewObjectFrom(sharedTpl,
 						engine.IntValue(id),
 						engine.IntValue(i),
 						engine.Bool(shared),
 						engine.IntValue(id*1000+i),
 					)
+					if err != nil {
+						t.Errorf("goroutine %d iter %d: NewObjectFrom failed: %v", id, i, err)
+						return
+					}
 					v, ok := o.GetOwnDataValue(r.KeyFromGoString("delta"))
 					if !ok || v != engine.IntValue(id*1000+i) {
 						t.Errorf("goroutine %d iter %d: unexpected delta=%v ok=%v", id, i, v, ok)

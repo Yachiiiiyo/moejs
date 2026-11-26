@@ -138,11 +138,13 @@ func TestMeasureLiveIterativeDeepGraphAndInterrupt(t *testing.T) {
 	full := r.MeasureLive()
 	assert.Greater(t, full, int64(30000*allocObjectBase))
 
-	// With interrupt set before walking, MeasureLive stops at the first checkpoint (4096 nodes).
+	// With interrupt set before walking, MeasureLive stops at the first checkpoint (4096 nodes)
+	// and must NOT overwrite Stats().LiveBytes with the truncated partial sum.
 	r.Interrupt("stop")
 	partial := r.MeasureLive()
 	r.ClearInterrupt()
 	assert.Less(t, partial, full/2, "interrupted MeasureLive must stop early")
+	assert.Equal(t, full, r.Stats().LiveBytes, "interrupted MeasureLive must not overwrite Stats.LiveBytes")
 }
 
 func TestCheckLiveLimit(t *testing.T) {

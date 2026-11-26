@@ -113,6 +113,11 @@ func (r *Realm) visitExtIntrinsics(visit func(*Object)) {
 // initGlobal: writable and configurable in a mutable realm, read-only in
 // the shared template (the lockdown model, as initGlobal does).
 func (r *Realm) bindGlobal(name *String, v Value) {
+	savedMax := r.allocMax
+	if savedMax > 0 {
+		r.allocMax = 0
+		defer func() { r.allocMax = savedMax }()
+	}
 	attrs := attrHidden
 	if r.buildingShared {
 		attrs = attrFrozen

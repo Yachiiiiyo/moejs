@@ -685,7 +685,13 @@ func (s *Shape) root() *Shape {
 // so repeated freezes of same-shaped objects converge on one shape.
 func (s *Shape) replaceAttrs(r *Realm, key PropertyKey, attrs uint8) *Shape {
 	props := s.Props()
+	if len(props) > 0 && r.charge(int64(len(props))*allocShape) != nil {
+		return s
+	}
 	n := s.root()
+	if s.count > maxShapeProps && n.shared {
+		n = r.localRoot(n.proto)
+	}
 	for _, p := range props {
 		a := p.attrs
 		if p.key == key {
@@ -700,7 +706,13 @@ func (s *Shape) replaceAttrs(r *Realm, key PropertyKey, attrs uint8) *Shape {
 // (used by freeze and seal).
 func (s *Shape) mapAttrs(r *Realm, fn func(attrs uint8) uint8) *Shape {
 	props := s.Props()
+	if len(props) > 0 && r.charge(int64(len(props))*allocShape) != nil {
+		return s
+	}
 	n := s.root()
+	if s.count > maxShapeProps && n.shared {
+		n = r.localRoot(n.proto)
+	}
 	for _, p := range props {
 		n = n.addProperty(r, p.key, fn(p.attrs))
 	}
@@ -709,24 +721,44 @@ func (s *Shape) mapAttrs(r *Realm, fn func(attrs uint8) uint8) *Shape {
 
 // rebase replays the chain onto a different root (prototype change).
 func (s *Shape) rebase(r *Realm, root *Shape) *Shape {
+	props := s.Props()
+	if len(props) > 0 && r.charge(int64(len(props))*allocShape) != nil {
+		return s
+	}
 	n := root
-	for _, p := range s.Props() {
+	if s.count > maxShapeProps && n.shared {
+		n = r.localRoot(n.proto)
+	}
+	for _, p := range props {
 		n = n.addProperty(r, p.key, p.attrs)
 	}
 	return n
 }
 
 // removeSlot returns a shape with the same prototype and property order as s,
-// omitting the property at slot. props must be s.Props().
-func (s *Shape) removeSlot(r *Realm, props []shapeProp, slot uint32) *Shape {
+// omitting the property at slot. It always localizes into r's own shape tree
+// so post-delete shapes never consume the process-wide shared shape cache, and
+// charges the replay cost against r's allocation budget (returning false on
+// overrun without allocating). props must be s.Props().
+func (s *Shape) removeSlot(r *Realm, props []shapeProp, slot uint32) (*Shape, bool) {
 	n := s
 	for range s.count - slot {
 		n = n.parent
 	}
+	steps := int64(s.count - slot - 1)
+	if n.shared {
+		steps += int64(n.count)
+	}
+	if steps > 0 && r.charge(steps*allocShape) != nil {
+		return nil, false
+	}
+	if n.shared {
+		n = r.localize(n)
+	}
 	for _, p := range props[slot+1:] {
 		n = n.addProperty(r, p.key, p.attrs)
 	}
-	return n
+	return n, true
 }
 
 // ICEntry is one inline-cache entry for a named property access. It is valid

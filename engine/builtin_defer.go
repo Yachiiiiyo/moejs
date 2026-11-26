@@ -212,6 +212,14 @@ func (r *Realm) resolveColdGlobals() {
 }
 
 func (r *Realm) defineColdGlobal(i int) {
+	// Suspend allocation budgeting while installing a lazy intrinsic/cold
+	// global so a tight budget on first touch can never clear r.coldGlobals
+	// while failing Global.addNamed and leaving the builtin permanently absent.
+	savedMax := r.allocMax
+	if savedMax > 0 {
+		r.allocMax = 0
+		defer func() { r.allocMax = savedMax }()
+	}
 	g := r.Global
 	var cell propCell
 	switch {
@@ -413,6 +421,11 @@ func (lk *lazyKeys) isPending(key PropertyKey) bool {
 // resolve defines key, about to be read, if it is a pending entry, and
 // every entry if key is not in the table.
 func (lk *lazyKeys) resolve(o *Object, key PropertyKey) {
+	savedMax := lk.r.allocMax
+	if savedMax > 0 {
+		lk.r.allocMax = 0
+		defer func() { lk.r.allocMax = savedMax }()
+	}
 	for i := range lk.t.defs {
 		if lk.t.defs[i].key == key {
 			if lk.pending&(1<<i) != 0 {
@@ -433,6 +446,11 @@ func (lk *lazyKeys) resolve(o *Object, key PropertyKey) {
 // root when some entries were defined already (keeping their values).
 func (lk *lazyKeys) resolveAll(o *Object) {
 	r, defs := lk.r, lk.t.defs
+	savedMax := r.allocMax
+	if savedMax > 0 {
+		r.allocMax = 0
+		defer func() { r.allocMax = savedMax }()
+	}
 	var kept [63]Value
 	if lk.pending != 1<<len(defs)-1 {
 		for i := range defs {

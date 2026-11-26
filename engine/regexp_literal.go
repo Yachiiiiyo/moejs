@@ -344,29 +344,53 @@ func (w *litWalker) walk(n *reNode) litInfo {
 				// Collect a contiguous run of literal OpChar nodes.
 				run := w.alloc(min(len(n.Subs)-i+1, maxReqLitLen))
 				run = append(run, c1)
-				if cnt == 2 && len(run) < maxReqLitLen {
+				if cnt == 2 {
 					run = append(run, c2)
 				}
-				runExact := cnt <= maxReqLitLen
+				runExact := true
+				var tailBuf [maxReqLitLen]litChar
+				tailPos := 0
 				for i+1 < len(n.Subs) && n.Subs[i+1].Op == reOpChar {
 					nc1, nc2, ncnt := w.charSetLit(n.Subs[i+1].Set)
 					if ncnt == 0 {
 						break
 					}
 					i++
-					if len(run)+ncnt <= maxReqLitLen {
-						run = append(run, nc1)
-						if ncnt == 2 {
-							run = append(run, nc2)
-						}
-					} else {
-						runExact = false
-						if len(run) < maxReqLitLen {
+					if runExact {
+						if len(run)+ncnt <= maxReqLitLen {
 							run = append(run, nc1)
+							if ncnt == 2 {
+								run = append(run, nc2)
+							}
+							continue
 						}
+						// Run exceeded maxReqLitLen: freeze run as prefix
+						// (without splitting a 2-unit astral surrogate pair)
+						// and track the true trailing maxReqLitLen units in
+						// tailBuf for suffix.
+						runExact = false
+						copy(tailBuf[:], run)
+						tailPos = len(run) % maxReqLitLen
+					}
+					tailBuf[tailPos] = nc1
+					tailPos = (tailPos + 1) % maxReqLitLen
+					if ncnt == 2 {
+						tailBuf[tailPos] = nc2
+						tailPos = (tailPos + 1) % maxReqLitLen
 					}
 				}
-				sub := litInfo{exact: runExact, prefix: run, suffix: run, best: run}
+				var sub litInfo
+				if runExact {
+					sub = litInfo{exact: true, prefix: run, suffix: run, best: run}
+				} else {
+					suffix := w.alloc(maxReqLitLen)
+					suffix = append(suffix, tailBuf[tailPos:]...)
+					suffix = append(suffix, tailBuf[:tailPos]...)
+					if w.unicode && len(suffix) > 0 && isLowSurrogate(rune(suffix[0].unit)) {
+						suffix = suffix[1:]
+					}
+					sub = litInfo{exact: false, prefix: run, suffix: suffix, best: pickBestLit(run, suffix)}
+				}
 				res = w.combineSeq(res, sub)
 				continue
 			}
@@ -395,7 +419,7 @@ func (w *litWalker) walk(n *reNode) litInfo {
 			for range k {
 				rep = append(rep, sub.prefix...)
 			}
-			exact := n.Min == n.Max && n.Min*len(sub.prefix) <= maxReqLitLen
+			exact := n.Min == n.Max && k == n.Min
 			return litInfo{exact: exact, prefix: rep, suffix: rep, best: rep}
 		}
 		best := sub.best
@@ -569,10 +593,14 @@ func (w *litWalker) concatHead(a, b []litChar) []litChar {
 	if len(b) == 0 || len(a) >= maxReqLitLen {
 		return a[:min(len(a), maxReqLitLen)]
 	}
+	truncated := len(a)+len(b) > maxReqLitLen
 	n := min(len(a)+len(b), maxReqLitLen)
 	out := w.alloc(n)
 	out = append(out, a...)
 	out = append(out, b[:n-len(a)]...)
+	if truncated && w.unicode && len(out) > 0 && isHighSurrogate(rune(out[len(out)-1].unit)) {
+		out = out[:len(out)-1]
+	}
 	return out
 }
 
@@ -586,10 +614,14 @@ func (w *litWalker) concatTail(a, b []litChar) []litChar {
 	if len(b) >= maxReqLitLen {
 		return b[len(b)-maxReqLitLen:]
 	}
+	truncated := len(a)+len(b) > maxReqLitLen
 	needA := min(len(a), maxReqLitLen-len(b))
 	out := w.alloc(needA + len(b))
 	out = append(out, a[len(a)-needA:]...)
 	out = append(out, b...)
+	if truncated && w.unicode && len(out) > 0 && isLowSurrogate(rune(out[0].unit)) {
+		out = out[1:]
+	}
 	return out
 }
 
@@ -629,62 +661,24 @@ func (l *reqLiteral) scan(s *String, from int, sticky bool) (nextPos int, ok boo
 		if len(l.utf16) > 0 {
 			return 0, false
 		}
+		if sticky {
+			// Check O(1) anchored prefixes before any O(n) interior scan.
+			if l.ascii != "" && l.asciiPref && !strings.HasPrefix(hay[nextPos:], l.ascii) {
+				return 0, false
+			}
+			if l.fold != "" && l.foldPref && !hasFoldPrefixASCII(hay[nextPos:], l.fold, l.foldMask) {
+				return 0, false
+			}
+			if l.ascii != "" && !l.asciiPref && strings.Index(hay[nextPos:], l.ascii) < 0 {
+				return 0, false
+			}
+			if l.fold != "" && !l.foldPref && indexFoldASCII(hay[nextPos:], l.fold, l.foldMask, l.foldAnchor) < 0 {
+				return 0, false
+			}
+			return nextPos, true
+		}
 		if l.ascii != "" {
-			if sticky && l.asciiPref {
-				if !strings.HasPrefix(hay[nextPos:], l.ascii) {
-					return 0, false
-				}
-			} else {
-				idx := strings.Index(hay[nextPos:], l.ascii)
-				if idx < 0 {
-					return 0, false
-				}
-				if l.asciiPref {
-					nextPos += idx
-				}
-			}
-		}
-		if l.fold != "" {
-			if sticky && l.foldPref {
-				if !hasFoldPrefixASCII(hay[nextPos:], l.fold, l.foldMask) {
-					return 0, false
-				}
-			} else {
-				idx := indexFoldASCII(hay[nextPos:], l.fold, l.foldMask, l.foldAnchor)
-				if idx < 0 {
-					return 0, false
-				}
-				if l.foldPref {
-					nextPos += idx
-				}
-			}
-		}
-		return nextPos, true
-	}
-
-	u := s.UTF16()
-	if len(l.utf16) > 0 {
-		if sticky && l.utf16Pref {
-			if !hasPrefixUTF16(u[nextPos:], l.utf16) {
-				return 0, false
-			}
-		} else {
-			idx := indexUTF16(u[nextPos:], l.utf16)
-			if idx < 0 {
-				return 0, false
-			}
-			if l.utf16Pref {
-				nextPos += idx
-			}
-		}
-	}
-	if l.ascii != "" {
-		if sticky && l.asciiPref {
-			if !hasASCIIPrefixUTF16(u[nextPos:], l.ascii) {
-				return 0, false
-			}
-		} else {
-			idx := indexASCIIInUTF16(u[nextPos:], l.ascii)
+			idx := strings.Index(hay[nextPos:], l.ascii)
 			if idx < 0 {
 				return 0, false
 			}
@@ -692,20 +686,66 @@ func (l *reqLiteral) scan(s *String, from int, sticky bool) (nextPos int, ok boo
 				nextPos += idx
 			}
 		}
-	}
-	if l.fold != "" && !l.foldASCIIOnly {
-		if sticky && l.foldPref {
-			if !hasFoldPrefixUTF16(u[nextPos:], l.fold, l.foldMask) {
-				return 0, false
-			}
-		} else {
-			idx := indexFoldInUTF16(u[nextPos:], l.fold, l.foldMask)
+		if l.fold != "" {
+			idx := indexFoldASCII(hay[nextPos:], l.fold, l.foldMask, l.foldAnchor)
 			if idx < 0 {
 				return 0, false
 			}
 			if l.foldPref {
 				nextPos += idx
 			}
+		}
+		return nextPos, true
+	}
+
+	u := s.UTF16()
+	if sticky {
+		// Check O(1) anchored prefixes before any O(n) interior scan.
+		if len(l.utf16) > 0 && l.utf16Pref && !hasPrefixUTF16(u[nextPos:], l.utf16) {
+			return 0, false
+		}
+		if l.ascii != "" && l.asciiPref && !hasASCIIPrefixUTF16(u[nextPos:], l.ascii) {
+			return 0, false
+		}
+		if l.fold != "" && !l.foldASCIIOnly && l.foldPref && !hasFoldPrefixUTF16(u[nextPos:], l.fold, l.foldMask) {
+			return 0, false
+		}
+		if len(l.utf16) > 0 && !l.utf16Pref && indexUTF16(u[nextPos:], l.utf16) < 0 {
+			return 0, false
+		}
+		if l.ascii != "" && !l.asciiPref && indexASCIIInUTF16(u[nextPos:], l.ascii) < 0 {
+			return 0, false
+		}
+		if l.fold != "" && !l.foldASCIIOnly && !l.foldPref && indexFoldInUTF16(u[nextPos:], l.fold, l.foldMask) < 0 {
+			return 0, false
+		}
+		return nextPos, true
+	}
+	if len(l.utf16) > 0 {
+		idx := indexUTF16(u[nextPos:], l.utf16)
+		if idx < 0 {
+			return 0, false
+		}
+		if l.utf16Pref {
+			nextPos += idx
+		}
+	}
+	if l.ascii != "" {
+		idx := indexASCIIInUTF16(u[nextPos:], l.ascii)
+		if idx < 0 {
+			return 0, false
+		}
+		if l.asciiPref {
+			nextPos += idx
+		}
+	}
+	if l.fold != "" && !l.foldASCIIOnly {
+		idx := indexFoldInUTF16(u[nextPos:], l.fold, l.foldMask)
+		if idx < 0 {
+			return 0, false
+		}
+		if l.foldPref {
+			nextPos += idx
 		}
 	}
 	return nextPos, true
@@ -780,40 +820,13 @@ func hasPrefixUTF16(u, needle []uint16) bool {
 }
 
 func indexUTF16(u, needle []uint16) int {
-	n := len(needle)
-	if n == 0 {
+	if len(needle) == 0 {
 		return 0
 	}
-	if len(u) < n {
+	if len(u) < len(needle) {
 		return -1
 	}
-	c0 := needle[0]
-	if n == 1 {
-		for i, c := range u {
-			if c == c0 {
-				return i
-			}
-		}
-		return -1
-	}
-	cLast := needle[n-1]
-	limit := len(u) - n
-	for i := 0; i <= limit; i++ {
-		if u[i] != c0 || u[i+n-1] != cLast {
-			continue
-		}
-		match := true
-		for j := 1; j < n-1; j++ {
-			if u[i+j] != needle[j] {
-				match = false
-				break
-			}
-		}
-		if match {
-			return i
-		}
-	}
-	return -1
+	return indexUnits(u, needle)
 }
 
 func hasASCIIPrefixUTF16(u []uint16, needle string) bool {
@@ -829,40 +842,13 @@ func hasASCIIPrefixUTF16(u []uint16, needle string) bool {
 }
 
 func indexASCIIInUTF16(u []uint16, needle string) int {
-	n := len(needle)
-	if n == 0 {
+	if len(needle) == 0 {
 		return 0
 	}
-	if len(u) < n {
+	if len(u) < len(needle) {
 		return -1
 	}
-	c0 := uint16(needle[0])
-	if n == 1 {
-		for i, c := range u {
-			if c == c0 {
-				return i
-			}
-		}
-		return -1
-	}
-	cLast := uint16(needle[n-1])
-	limit := len(u) - n
-	for i := 0; i <= limit; i++ {
-		if u[i] != c0 || u[i+n-1] != cLast {
-			continue
-		}
-		match := true
-		for j := 1; j < n-1; j++ {
-			if u[i+j] != uint16(needle[j]) {
-				match = false
-				break
-			}
-		}
-		if match {
-			return i
-		}
-	}
-	return -1
+	return indexUnitsASCII(u, needle)
 }
 
 func hasFoldPrefixUTF16(u []uint16, needle, mask string) bool {

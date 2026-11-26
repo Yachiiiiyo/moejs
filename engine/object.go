@@ -505,12 +505,17 @@ func (o *Object) removeNamed(r *Realm, key PropertyKey) {
 		}
 		if o.extra&extraKeepShape != 0 && o.shape.count <= maxKeepShapeDeleteProps {
 			props := o.shape.Props()
-			o.shape = o.shape.removeSlot(r, props, slot)
-			copy(o.slots[slot:], o.slots[slot+1:])
-			last := len(o.slots) - 1
-			o.slots[last] = Value{}
-			o.slots = o.slots[:last]
-			r.bumpEpoch(o)
+			if next, ok := o.shape.removeSlot(r, props, slot); ok {
+				o.shape = next
+				copy(o.slots[slot:], o.slots[slot+1:])
+				last := len(o.slots) - 1
+				o.slots[last] = Value{}
+				o.slots = o.slots[:last]
+				r.bumpEpoch(o)
+				return
+			}
+			// Budget refused compaction: leave o consistent and let the
+			// pending overrun stop execution (toDictionary would also refuse).
 			return
 		}
 		if !o.toDictionary(r) {
@@ -622,6 +627,9 @@ func (o *Object) addIndex(r *Realm, i uint32, cell propCell) {
 			o.elements[i] = cell.value
 		}
 		r.bumpEpoch(o)
+		return
+	}
+	if r.charge(allocMapEntry) != nil {
 		return
 	}
 	o.sparseMap()[i] = cell
@@ -1243,12 +1251,16 @@ func (o *Object) SetPrototypeOf(r *Realm, proto *Object) bool {
 	if o.flags&flagHasLazy != 0 {
 		o.resolveAllLazy() // a lazy object keeps a shape no other object has
 	}
+	if o.flags&flagDict == 0 {
+		next := o.shape.rebase(r, r.rootShapeFor(proto))
+		if next == o.shape && o.shape.count > 0 && r.Interrupted() {
+			return false
+		}
+		o.shape = next
+	}
 	o.proto = proto
 	if proto != nil {
 		r.markPrototype(proto)
-	}
-	if o.flags&flagDict == 0 {
-		o.shape = o.shape.rebase(r, r.rootShapeFor(proto))
 	}
 	r.bumpEpoch(o)
 	return true
@@ -1412,8 +1424,14 @@ func (o *Object) deferInstall(r *Realm, install func(*Realm, *Object)) {
 }
 
 // runInstall runs a deferred installer; o is an ordinary object again when
-// it starts.
+// it starts. Allocation budgets are suspended so a tight budget on first touch
+// cannot leave a builtin prototype half-installed.
 func (o *Object) runInstall(lp *lazyProps) {
+	savedMax := lp.r.allocMax
+	if savedMax > 0 {
+		lp.r.allocMax = 0
+		defer func() { lp.r.allocMax = savedMax }()
+	}
 	o.internal = nil
 	o.flags &^= flagHasLazy
 	lp.install(lp.r, o)

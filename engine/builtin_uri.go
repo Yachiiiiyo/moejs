@@ -95,7 +95,7 @@ func uriEncode(r *Realm, v Value, unescaped *uriSet) (Value, error) {
 			}
 		}
 		if extra == 0 {
-			return StringValue(s), nil
+			return StringValue(f), nil
 		}
 		if len(str)+extra > maxStringLength {
 			return Undefined(), r.invalidStringLength()
@@ -158,6 +158,11 @@ func uriDecode(r *Realm, v Value, reserved *uriSet) (Value, error) {
 		}
 	}
 	if first < 0 {
+		if s.kind == strRope {
+			if f := s.flat.Load(); f != nil {
+				return StringValue(f), nil
+			}
+		}
 		return StringValue(s), nil
 	}
 	var sb StringBuilder
@@ -264,6 +269,11 @@ func globalEscape(r *Realm, this Value, args []Value) (Value, error) {
 		}
 	}
 	if size == n {
+		if s.kind == strRope {
+			if f := s.flat.Load(); f != nil {
+				return StringValue(f), nil
+			}
+		}
 		return StringValue(s), nil
 	}
 	if size > maxStringLength {
@@ -299,6 +309,11 @@ func globalUnescape(r *Realm, this Value, args []Value) (Value, error) {
 		}
 	}
 	if first < 0 {
+		if s.kind == strRope {
+			if f := s.flat.Load(); f != nil {
+				return StringValue(f), nil
+			}
+		}
 		return StringValue(s), nil
 	}
 	var sb StringBuilder

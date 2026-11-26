@@ -55,28 +55,54 @@ func FromHostString(g string) *String {
 }
 
 // initHostString initializes *dst from the non-empty Go string g without
-// allocating a decoded UTF-16 buffer for non-ASCII input.
+// allocating a decoded UTF-16 buffer for non-ASCII input. It panics if the
+// UTF-16 length exceeds MaxStringLength (avoiding int32 wrap on >= 2 GiB
+// strings).
 func initHostString(dst *String, g string) {
+	if !tryInitHostString(dst, g, MaxStringLength) {
+		panic("moejs: string length exceeds MaxStringLength")
+	}
+}
+
+// tryInitHostString initializes *dst from the non-empty Go string g without
+// allocating a decoded UTF-16 buffer for non-ASCII input, reporting false if
+// the UTF-16 code-unit length exceeds limit (preventing int32 wrap).
+func tryInitHostString(dst *String, g string, limit int) bool {
+	if int64(len(g)) > int64(limit)*3 {
+		return false
+	}
 	if len(g) >= jsonPlainMin {
 		i := jsonScan(g, 0, swarMSB)
 		if i == len(g) {
+			if len(g) > limit {
+				return false
+			}
 			*dst = String{s: g, n: int32(len(g)), kind: strASCII, jsonPlain: true}
-			return
+			return true
 		}
 		if g[i] < 0x80 {
 			if isASCII(g[i+1:]) {
+				if len(g) > limit {
+					return false
+				}
 				*dst = String{s: g, n: int32(len(g)), kind: strASCII}
-				return
+				return true
 			}
 			n, valid, _ := scanHostUTF8(g, i+1, false)
+			if n > limit {
+				return false
+			}
 			flags := lazySrcUTF8
 			if valid {
 				flags |= lazyValidUTF8
 			}
 			*dst = String{s: g, n: int32(n), kind: strLazy, lazyFlags: flags}
-			return
+			return true
 		}
 		n, valid, plain := scanHostUTF8(g, i, true)
+		if n > limit {
+			return false
+		}
 		flags := lazySrcUTF8
 		if valid {
 			flags |= lazyValidUTF8
@@ -85,11 +111,14 @@ func initHostString(dst *String, g string) {
 			}
 		}
 		*dst = String{s: g, n: int32(n), kind: strLazy, lazyFlags: flags}
-		return
+		return true
 	}
 	if isASCII(g) {
+		if len(g) > limit {
+			return false
+		}
 		*dst = String{s: g, n: int32(len(g)), kind: strASCII}
-		return
+		return true
 	}
 	i := jsonScan(g, 0, swarMSB)
 	plainPrefix := i < len(g) && g[i] >= 0x80
@@ -98,6 +127,9 @@ func initHostString(dst *String, g string) {
 		start = i + 1
 	}
 	n, valid, plain := scanHostUTF8(g, start, plainPrefix)
+	if n > limit {
+		return false
+	}
 	flags := lazySrcUTF8
 	if valid {
 		flags |= lazyValidUTF8
@@ -106,22 +138,42 @@ func initHostString(dst *String, g string) {
 		}
 	}
 	*dst = String{s: g, n: int32(n), kind: strLazy, lazyFlags: flags}
+	return true
 }
 
-// fromHostString converts a Go string from the host in realm r, charging
-// MaxAllocBytes upfront for the decoded storage size of a lazy string so lazy
-// decoding can never bypass the allocation budget.
+// NewString converts a Go (UTF-8) string into a JavaScript string in realm r,
+// enforcing the string length limit and charging MaxAllocBytes upfront for
+// both ASCII and lazy UTF-16 strings. Prefer NewString over FromHostString
+// whenever a *Realm is available so host strings respect the realm budget.
+func (r *Realm) NewString(g string) (*String, error) {
+	return r.fromHostString(g)
+}
+
+// fromHostString converts a Go string from the host in realm r, enforcing
+// maxStringLength and charging MaxAllocBytes upfront for both ASCII strings
+// and the decoded storage size of lazy strings so host strings never bypass
+// the allocation budget.
 func (r *Realm) fromHostString(g string) (*String, error) {
 	if len(g) == 0 {
 		return emptyString, nil
 	}
-	s := FromHostString(g)
-	if r.allocMax > 0 && s.kind == strLazy {
-		if err := r.charge(s.lazyDecodedCost()); err != nil {
+	if int64(len(g)) > int64(maxStringLength)*3 {
+		return nil, r.invalidStringLength()
+	}
+	var s String
+	if !tryInitHostString(&s, g, maxStringLength) {
+		return nil, r.invalidStringLength()
+	}
+	if r.allocMax > 0 {
+		cost := allocStringHdr + int64(len(g))
+		if s.kind == strLazy {
+			cost = s.lazyDecodedCost()
+		}
+		if err := r.charge(cost); err != nil {
 			return nil, err
 		}
 	}
-	return s, nil
+	return &s, nil
 }
 
 // lazyDecodedCost returns the estimated byte cost of materializing s.
@@ -341,6 +393,9 @@ func appendLazyUnits(u []uint16, s *String) []uint16 {
 // quoteLazyPlainUTF16 writes the valid, JSON-plain UTF-8 string src (with n
 // UTF-16 code units) into js.sb as UTF-16 without decoding or caching s.flat.
 func (js *jsonStringifier) quoteLazyPlainUTF16(src string, n int) error {
+	if err := js.checkQuoteBound(n+1, true); err != nil {
+		return err
+	}
 	sb := &js.sb
 	sb.upgrade()
 	sb.Grow(n + 1)

@@ -870,18 +870,37 @@ func typedArrayFrom(r *Realm, this Value, args []Value) (Value, error) {
 // NewUint8Array creates a native Uint8Array backed by a new fixed-length
 // ArrayBuffer wrapping b without copying: JavaScript reads and writes b
 // directly, and nothing is written past len(b). A nil slice produces a valid
-// 0-length Uint8Array. When an allocation budget is active, the wrapper
-// objects and exposed byte length are charged via chargeNote.
-func (r *Realm) NewUint8Array(b []byte) *Object {
+// 0-length Uint8Array. A slice longer than 2 GiB - 1 bytes returns a
+// RangeError. When an allocation budget is active, the wrapper objects and
+// exposed byte length are charged and a budget overrun returns nil and the
+// error.
+func (r *Realm) NewUint8Array(b []byte) (*Object, error) {
+	if len(b) > maxBufferLength {
+		return nil, r.RangeError("Array buffer allocation failed")
+	}
 	if b == nil {
 		b = []byte{}
 	} else {
 		b = b[:len(b):len(b)]
 	}
-	r.chargeNote(2*allocObjectBase + allocBufferBase + int64(len(b)))
 	bi := r.binaryIntr()
+	if err := r.charge(2*allocObjectBase + allocBufferBase + int64(len(b))); err != nil {
+		return nil, err
+	}
 	buf := r.newBufferObject(bi.ArrayBufferPrototype, ClassArrayBuffer, b, -1)
-	return r.newTypedArrayObject(bi.typedArrayPrototypes[elemUint8], elemUint8, buf, 0, len(b))
+	return r.newTypedArrayObject(bi.typedArrayPrototypes[elemUint8], elemUint8, buf, 0, len(b)), nil
+}
+
+// IsUint8Array reports whether o is a Uint8Array (even if its backing
+// ArrayBuffer is detached or the view is out-of-bounds). It returns false for
+// Uint8ClampedArray, other TypedArray kinds, ArrayBuffer, DataView, and all
+// other objects.
+func (o *Object) IsUint8Array() bool {
+	if o == nil || o.class != ClassTypedArray {
+		return false
+	}
+	ta, ok := o.internal.(*typedArray)
+	return ok && ta.kind == elemUint8
 }
 
 // Uint8ArrayBytes returns the viewed byte slice without copying when o is a

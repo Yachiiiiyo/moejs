@@ -159,6 +159,10 @@ func (rt *Runtime) CheckLiveLimit() error {
 	return rt.realm.CheckLiveLimitWith(rt.env, rt.argStack...)
 }
 
+// MaxLiveBytes returns the live heap threshold checked by CheckLiveLimit
+// (0 if unlimited).
+func (rt *Runtime) MaxLiveBytes() int64 { return rt.realm.MaxLiveBytes() }
+
 // SetMaxLiveBytes updates the threshold checked by CheckLiveLimit. Zero or a
 // negative value disables the limit.
 func (rt *Runtime) SetMaxLiveBytes(n int64) { rt.realm.SetMaxLiveBytes(n) }

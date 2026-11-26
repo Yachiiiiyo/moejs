@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -50,29 +51,35 @@ export function callHostAlloc(n) {
 		require.NoError(t, rt.Load(mod))
 
 		raw := []byte{0x10, 0x20, 0x30, 0x40, 0x50}
-		arg := rt.NewUint8Array(raw)
+		arg, err := rt.NewUint8Array(raw)
+		require.NoError(t, err)
+		assert.True(t, arg.IsUint8Array())
 		res, err := rt.Call(mutateHook, arg)
 		require.NoError(t, err)
 
 		// Zero-copy mutation in raw and zero-copy subarray return.
 		assert.Equal(t, byte(0xef), raw[0])
+		assert.True(t, res.IsUint8Array())
 		sub, ok := res.Uint8ArrayBytes()
 		require.True(t, ok)
 		assert.Equal(t, []byte{0x20, 0x30, 0x40}, sub)
 		assert.Same(t, &raw[1], &sub[0])
 
 		// nil produces valid 0-length Uint8Array.
-		emptyVal := rt.NewUint8Array(nil)
+		emptyVal, err := rt.NewUint8Array(nil)
+		require.NoError(t, err)
+		assert.True(t, emptyVal.IsUint8Array())
 		eb, ok := emptyVal.Uint8ArrayBytes()
 		require.True(t, ok)
 		assert.NotNil(t, eb)
 		assert.Empty(t, eb)
 
-		// Mixed binary objects: Uint8ArrayBytes only matches Uint8Array; BytesView matches all.
+		// Mixed binary objects: Uint8ArrayBytes/IsUint8Array only match Uint8Array; BytesView matches all.
 		typesVal, err := rt.Call(makeTypesHook)
 		require.NoError(t, err)
 		u8v, err := rt.Get(typesVal, "u8")
 		require.NoError(t, err)
+		assert.True(t, u8v.IsUint8Array())
 		b, ok := u8v.Uint8ArrayBytes()
 		require.True(t, ok)
 		assert.Equal(t, []byte{10, 11, 12, 13, 14, 15, 16, 17}, b)
@@ -89,6 +96,7 @@ export function callHostAlloc(n) {
 		} {
 			v, err := rt.Get(typesVal, k.name)
 			require.NoError(t, err)
+			assert.False(t, v.IsUint8Array(), k.name)
 			_, ok := v.Uint8ArrayBytes()
 			assert.False(t, ok, k.name)
 			vb, ok := v.BytesView()
@@ -97,17 +105,28 @@ export function callHostAlloc(n) {
 		}
 	}
 
-	// Outer rt.NewUint8Array does not leave a stale interrupt when budget is small,
-	// whereas host NativeFunc calls to r.NewUint8Array inside Call DO enforce MaxAllocBytes.
+	// Outer rt.NewUint8Array enforces MaxAllocBytes and returns ErrAllocLimit cleanly
+	// without leaving rtBudget interrupted or losing globalThis.Uint8Array,
+	// whereas host NativeFunc calls to r.NewUint8Array inside Call ALSO enforce MaxAllocBytes.
 	rtBudget := moejs.NewRuntime(moejs.Options{MaxAllocBytes: 4096})
 	require.NoError(t, rtBudget.SetGlobal("makeBuf", moejs.NativeFunc(func(r *moejs.Realm, _ moejs.Value, _ []moejs.Value) (moejs.Value, error) {
-		return engine.ObjectValue(r.NewUint8Array(make([]byte, 2048))), nil
+		o, err := r.NewUint8Array(make([]byte, 2048))
+		if err != nil {
+			return moejs.Undefined(), err
+		}
+		return engine.ObjectValue(o), nil
 	})))
 	require.NoError(t, rtBudget.Load(mod))
 
-	// Large host input created outside Call must NOT leave rtBudget interrupted.
-	bigInput := rtBudget.NewUint8Array(make([]byte, 16384))
-	_, err = rtBudget.Call(mutateHook, bigInput)
+	// Oversized host input exceeds budget, returns ErrAllocLimit, and does NOT leave rtBudget interrupted.
+	_, err = rtBudget.NewUint8Array(make([]byte, 16384))
+	require.ErrorIs(t, err, moejs.ErrAllocLimit)
+	assert.False(t, rtBudget.Realm().Interrupted())
+
+	// Runtime remains usable with globalThis.Uint8Array intact.
+	smallInput, err := rtBudget.NewUint8Array([]byte{1, 2, 3, 4})
+	require.NoError(t, err)
+	_, err = rtBudget.Call(mutateHook, smallInput)
 	require.NoError(t, err)
 
 	// Unbounded allocation via NativeFunc calling r.NewUint8Array hits ErrAllocLimit.
@@ -134,11 +153,16 @@ export function fromNative() {
 
 	rt := moejs.NewRuntime(moejs.Options{})
 	require.NoError(t, rt.SetGlobal("makeItem", moejs.NativeFunc(func(r *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
-		return engine.ObjectValue(r.NewObjectFrom(tpl, args...)), nil
+		o, err := r.NewObjectFrom(tpl, args...)
+		if err != nil {
+			return moejs.Undefined(), err
+		}
+		return engine.ObjectValue(o), nil
 	})))
 	require.NoError(t, rt.Load(mod))
 
-	obj := rt.NewObjectFrom(tpl, moejs.String("msg"), moejs.String("ok"), moejs.Int(7))
+	obj, err := rt.NewObjectFrom(tpl, moejs.String("msg"), moejs.String("ok"), moejs.Int(7))
+	require.NoError(t, err)
 	res, err := rt.Call(formatHook, obj)
 	require.NoError(t, err)
 	assert.Equal(t, "msg|ok|7|type,text,index", res.String())
@@ -263,11 +287,55 @@ export function add(a, b) { return a + b; }
 			})
 		}()
 		assert.Equal(t, "boom", panicked)
-		// AfterFunc already completed before panic propagated, so clearing interrupt
-		// now leaves rt permanently clean with no late callback race.
-		rt.ClearInterrupt()
+		// AfterFunc already completed before panic propagated and cleared its
+		// own interrupt automatically, leaving rt immediately clean.
+		assert.NoError(t, rt.Realm().CheckInterrupt())
 		time.Sleep(5 * time.Millisecond)
 		assert.NoError(t, rt.Realm().CheckInterrupt())
+	})
+
+	t.Run("cancel racing with fn error does not leak interrupt onto pooled rt", func(t *testing.T) {
+		rt := moejs.NewRuntime(moejs.Options{})
+		require.NoError(t, rt.Load(mod))
+
+		sentinel := errors.New("js exception")
+		ctx, cancel := context.WithCancel(context.Background())
+		err := rt.RunContext(ctx, func(rt *moejs.Runtime) error {
+			cancel()
+			// Wait until AfterFunc has actually armed the interrupt before returning error.
+			for !rt.Realm().Interrupted() {
+				time.Sleep(time.Millisecond)
+			}
+			return sentinel
+		})
+		assert.ErrorIs(t, err, sentinel)
+		// RunContext must have cleared its own interrupt before returning.
+		assert.False(t, rt.Realm().Interrupted())
+		assert.NoError(t, rt.Realm().CheckInterrupt())
+
+		// Pooled runtime can run subsequent calls immediately without ClearInterrupt.
+		v, err := rt.Call(addHook, moejs.Int(10), moejs.Int(20))
+		require.NoError(t, err)
+		assert.Equal(t, "30", v.String())
+	})
+
+	t.Run("RunContext does not clear an unrelated later Interrupt", func(t *testing.T) {
+		rt := moejs.NewRuntime(moejs.Options{})
+		ctx, cancel := context.WithCancel(context.Background())
+		err := rt.RunContext(ctx, func(rt *moejs.Runtime) error {
+			cancel()
+			for !rt.Realm().Interrupted() {
+				time.Sleep(time.Millisecond)
+			}
+			// A newer external interrupt arrives after ctx's AfterFunc fired.
+			rt.Interrupt("later-external")
+			return errors.New("stopped")
+		})
+		require.Error(t, err)
+		var ie *moejs.InterruptedError
+		require.ErrorAs(t, rt.Realm().CheckInterrupt(), &ie)
+		assert.Equal(t, "later-external", ie.Value)
+		rt.ClearInterrupt()
 	})
 
 	t.Run("pooled reuse never sees leaked callback after return", func(t *testing.T) {
@@ -370,4 +438,142 @@ export function boom() {
 	_, err = rt.Call(mustHook(t, mod, "boom"))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "RangeError: Invalid array length")
+}
+
+func TestRuntimeBridgeLimitsAuditRegressions(t *testing.T) {
+	t.Run("MaxLiveBytes getter reflects options and updates", func(t *testing.T) {
+		rt := moejs.NewRuntime(moejs.Options{MaxLiveBytes: 128 << 10})
+		assert.Equal(t, int64(128<<10), rt.MaxLiveBytes())
+		rt.SetMaxLiveBytes(256 << 10)
+		assert.Equal(t, int64(256<<10), rt.MaxLiveBytes())
+		rt.SetMaxLiveBytes(0)
+		assert.Equal(t, int64(0), rt.MaxLiveBytes())
+	})
+
+	t.Run("NewUint8Array first-touch under tight budget preserves Uint8Array global", func(t *testing.T) {
+		for _, mutable := range []bool{false, true} {
+			rt := moejs.NewRuntime(moejs.Options{MutableIntrinsics: mutable, MaxAllocBytes: 512})
+			_, err := rt.NewUint8Array(make([]byte, 4096))
+			require.ErrorIs(t, err, moejs.ErrAllocLimit)
+			assert.False(t, rt.Realm().Interrupted())
+
+			rt.SetMaxAllocBytes(1 << 20)
+			s, err := moejs.CompileScript("check.js", `typeof ArrayBuffer === "function" && typeof Uint8Array === "function" && (new Uint8Array(4)).byteLength === 4`)
+			require.NoError(t, err)
+			v, err := rt.RunScript(s)
+			require.NoError(t, err)
+			assert.Equal(t, "true", v.String())
+		}
+	})
+
+	t.Run("NewObjectFrom slow template returns error instead of silently truncating", func(t *testing.T) {
+		wideKeys := make([]string, 80)
+		wideVals := make([]moejs.Value, 80)
+		for i := range 80 {
+			wideKeys[i] = fmt.Sprintf("k%02d", i)
+			wideVals[i] = moejs.Int(int64(i))
+		}
+		wideTpl := moejs.NewObjectTemplate(wideKeys...)
+		idxTpl := moejs.NewObjectTemplate("a", "0", "b")
+
+		for _, tpl := range []*moejs.ObjectTemplate{wideTpl, idxTpl} {
+			rt := moejs.NewRuntime(moejs.Options{MaxAllocBytes: 64})
+			_, err := rt.NewObjectFrom(tpl, wideVals[:tpl.Len()]...)
+			require.ErrorIs(t, err, moejs.ErrAllocLimit)
+			assert.False(t, rt.Realm().Interrupted())
+
+			rtInt := moejs.NewRuntime(moejs.Options{})
+			rtInt.Interrupt("pre-stop")
+			_, err = rtInt.NewObjectFrom(tpl, wideVals[:tpl.Len()]...)
+			var ie *moejs.InterruptedError
+			require.ErrorAs(t, err, &ie)
+			assert.Equal(t, "pre-stop", ie.Value)
+		}
+	})
+
+	t.Run("alloc limit inside host placeholder receiver does not panic or materialize", func(t *testing.T) {
+		mod, err := moejs.Compile("host_stack.js", `
+export function runAnon(h) {
+	return (function() {
+		const a = [];
+		for (let i = 0; ; i++) a.push({ i });
+	}).call(h);
+}
+export function runNamed(h) {
+	function boom() {
+		const a = [];
+		for (let i = 0; ; i++) a.push({ i });
+	}
+	return boom.call(h);
+}
+`)
+		require.NoError(t, err)
+		runAnon := mustHook(t, mod, "runAnon")
+		runNamed := mustHook(t, mod, "runNamed")
+
+		for _, tc := range []struct {
+			name string
+			hook moejs.Hook
+			data any
+		}{
+			{"anon_map", runAnon, map[string]any{"x": 1, "y": "hello"}},
+			{"named_map", runNamed, map[string]any{"x": 1, "y": "hello"}},
+			{"anon_slice", runAnon, []any{1, 2, 3}},
+			{"named_slice", runNamed, []any{1, 2, 3}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rt := moejs.NewRuntime(moejs.Options{MaxAllocBytes: 32 << 10})
+				require.NoError(t, rt.Load(mod))
+				arg, err := rt.FromGo(tc.data)
+				require.NoError(t, err)
+				_, err = rt.Call(tc.hook, arg)
+				require.ErrorIs(t, err, moejs.ErrAllocLimit)
+				var lim *moejs.AllocLimitError
+				require.ErrorAs(t, err, &lim)
+				assert.NotEmpty(t, lim.Stack)
+			})
+		}
+	})
+
+	t.Run("KeepShape global interior delete loop respects MaxAllocBytes", func(t *testing.T) {
+		rt := moejs.NewRuntime(moejs.Options{MaxAllocBytes: 2 << 20})
+		for i := range 150 {
+			require.NoError(t, rt.SetGlobal(fmt.Sprintf("g_%03d", i), i))
+		}
+		s, err := moejs.CompileScript("del_loop.js", `
+const names = [];
+for (let i = 0; i < 150; i++) names.push("g_" + String(i).padStart(3, "0"));
+for (let i = 0; i < 5000; i++) {
+	const k = names[i % names.length];
+	delete globalThis[k];
+	globalThis[k] = i;
+}
+`)
+		require.NoError(t, err)
+		_, err = rt.RunScript(s)
+		require.ErrorIs(t, err, moejs.ErrAllocLimit)
+		assert.False(t, rt.Realm().Interrupted())
+	})
+}
+
+func TestRuntimeNewStringBudget(t *testing.T) {
+	rt := moejs.NewRuntime(moejs.Options{MaxAllocBytes: 4096})
+
+	asc, err := rt.NewString(strings.Repeat("a", 1024))
+	require.NoError(t, err)
+	assert.Equal(t, 1024, len(asc.String()))
+	assert.GreaterOrEqual(t, rt.AllocatedBytes(), int64(1024))
+
+	utf, err := rt.NewString(strings.Repeat("中", 512))
+	require.NoError(t, err)
+	assert.Equal(t, strings.Repeat("中", 512), utf.String())
+	assert.GreaterOrEqual(t, rt.AllocatedBytes(), int64(1024))
+
+	_, err = rt.NewString(strings.Repeat("a", 8192))
+	require.ErrorIs(t, err, moejs.ErrAllocLimit)
+	assert.False(t, rt.Realm().Interrupted())
+
+	_, err = rt.NewString(strings.Repeat("中", 4096))
+	require.ErrorIs(t, err, moejs.ErrAllocLimit)
+	assert.False(t, rt.Realm().Interrupted())
 }
