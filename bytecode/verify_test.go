@@ -2,6 +2,8 @@ package bytecode_test
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -68,6 +70,8 @@ func TestVerifyAllOpcodesHandled(t *testing.T) {
 			var words []uint32
 			// Ensure PopEnv and CopyEnv have a preceding PushEnv so envDepth > 0.
 			switch op {
+			case bytecode.MapArguments:
+				fn.HasArguments = true
 			case bytecode.PopEnv, bytecode.CopyEnv:
 				words = append(words, bytecode.EncodeABx(bytecode.PushEnv, 0, 1))
 			case bytecode.GetEnv, bytecode.SetEnv, bytecode.GetEnvChk:
@@ -1378,19 +1382,23 @@ func TestVerifyAuditRegressions(t *testing.T) {
 			Code: callEvalCode,
 		}, "TDZ length 0 != Names length 1")
 		// Out-of-range This / Var / Fields.
-		validLvl := &bytecode.EvalLevel{Names: []string{"a"}, Kinds: []uint8{0}, TDZ: []bool{false}}
+		validLvl := &bytecode.EvalLevel{
+			Names: []string{"a", "%newtarget"},
+			Kinds: []uint8{uint8(syntax.BindVar), uint8(syntax.BindHidden)},
+			TDZ:   []bool{false, false},
+		}
 		assertVerifyErr(t, &bytecode.Function{
-			NumRegs: 3, CaptureLayout: bytecode.CaptureLayout{bytecode.NoRegister},
+			NumRegs: 3, CaptureLayout: bytecode.CaptureLayout{bytecode.NoRegister, bytecode.NoRegister},
 			Extra: &bytecode.Extra{Evals: []*bytecode.EvalScope{{Env: validLvl, Var: 1, This: -1, Fields: -1}}},
 			Code:  callEvalCode,
 		}, "Var 1 out of range")
 		assertVerifyErr(t, &bytecode.Function{
-			NumRegs: 3, CaptureLayout: bytecode.CaptureLayout{bytecode.NoRegister},
+			NumRegs: 3, CaptureLayout: bytecode.CaptureLayout{bytecode.NoRegister, bytecode.NoRegister},
 			Extra: &bytecode.Extra{Evals: []*bytecode.EvalScope{{Env: validLvl, Var: -1, This: 5, Fields: -1}}},
 			Code:  callEvalCode,
 		}, "This 5 out of range")
 		assertVerifyErr(t, &bytecode.Function{
-			NumRegs: 3, CaptureLayout: bytecode.CaptureLayout{bytecode.NoRegister},
+			NumRegs: 3, CaptureLayout: bytecode.CaptureLayout{bytecode.NoRegister, bytecode.NoRegister},
 			Extra: &bytecode.Extra{Evals: []*bytecode.EvalScope{{Env: validLvl, Var: -1, This: -1, Fields: -2}}},
 			Code:  callEvalCode,
 		}, "Fields -2 out of range")
@@ -1402,7 +1410,7 @@ func TestVerifyAuditRegressions(t *testing.T) {
 		}, "EvalScope.Env depth exceeds active env chain length 0")
 		// Valid EvalScope matching active env chain passes.
 		require.NoError(t, bytecode.Verify(&bytecode.Function{
-			NumRegs: 3, CaptureLayout: bytecode.CaptureLayout{bytecode.NoRegister},
+			NumRegs: 3, CaptureLayout: bytecode.CaptureLayout{bytecode.NoRegister, bytecode.NoRegister},
 			Extra: &bytecode.Extra{Evals: []*bytecode.EvalScope{{Env: validLvl, Var: 0, This: 0, Fields: -1}}},
 			Code:  callEvalCode,
 		}))
@@ -1541,7 +1549,7 @@ func TestVerifyAuditRegressions(t *testing.T) {
 			},
 		}))
 
-		// 128 nested PushEnv before suspending ops / CallEval / CoerceThis rejected; 127 passes.
+		// 256 nested PushEnv before suspending ops / CallEval / CoerceThis rejected; 255 passes.
 		packedOps := []struct {
 			name string
 			code []uint32
@@ -1556,9 +1564,9 @@ func TestVerifyAuditRegressions(t *testing.T) {
 			{"CoerceThis", []uint32{bytecode.EncodeABC(bytecode.CoerceThis, 0, 0, 0)}},
 		}
 		for _, tc := range packedOps {
-			t.Run(tc.name+"_depth_128", func(t *testing.T) {
-				code := make([]uint32, 0, 132)
-				for range 128 {
+			t.Run(tc.name+"_depth_256", func(t *testing.T) {
+				code := make([]uint32, 0, 260)
+				for range 256 {
 					code = append(code, bytecode.EncodeABx(bytecode.PushEnv, 0, 1))
 				}
 				code = append(code, tc.code...)
@@ -1567,16 +1575,22 @@ func TestVerifyAuditRegressions(t *testing.T) {
 					NumRegs: 4,
 					Extra:   &bytecode.Extra{Evals: []*bytecode.EvalScope{{Var: -1, This: -1, Fields: -1}}},
 					Code:    code,
-				}, "exceeds maximum 127")
+				}, "exceeds maximum 255")
+			})
+			t.Run(tc.name+"_depth_255", func(t *testing.T) {
+				code := make([]uint32, 0, 259)
+				for range 255 {
+					code = append(code, bytecode.EncodeABx(bytecode.PushEnv, 0, 1))
+				}
+				code = append(code, tc.code...)
+				code = append(code, bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0))
+				require.NoError(t, bytecode.Verify(&bytecode.Function{
+					NumRegs: 4,
+					Extra:   &bytecode.Extra{Evals: []*bytecode.EvalScope{{Var: -1, This: -1, Fields: -1}}},
+					Code:    code,
+				}))
 			})
 		}
-		// Exactly 127 PushEnv + CoerceThis passes.
-		code127 := make([]uint32, 0, 129)
-		for range 127 {
-			code127 = append(code127, bytecode.EncodeABx(bytecode.PushEnv, 0, 1))
-		}
-		code127 = append(code127, bytecode.EncodeABC(bytecode.CoerceThis, 0, 0, 0), bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0))
-		require.NoError(t, bytecode.Verify(&bytecode.Function{Code: code127}))
 
 		// nextPC >= 1<<24 at packed-PC op (CoerceThis) and Module.BodyPC >= 1<<24 rejected.
 		if !testing.Short() {
@@ -1632,5 +1646,551 @@ func TestVerifyAuditRegressions(t *testing.T) {
 		require.Error(t, bytecode.VerifyAll([]*bytecode.Function{mod1, nil}))
 		bad := &bytecode.Function{Name: "bad", Code: nil}
 		require.Error(t, bytecode.VerifyAll([]*bytecode.Function{mod1, bad}))
+	})
+}
+
+func TestVerifySecondPassRegressions(t *testing.T) {
+	// [#1 P0] Handler StackDepth check must ignore infallible ops (e.g. PopEnv/Jmp
+	// emitted on break/continue/return out of try/for-of inside captured lexical scopes)
+	// while still rejecting throwing ops with st.minDepth < h.StackDepth.
+	t.Run("handler_stackdepth_infallible_ops", func(t *testing.T) {
+		validModules := []struct {
+			name string
+			src  string
+		}{
+			{
+				"async_return_in_try_inside_captured_block",
+				`export async function f() { { let a = 1; const ga = () => a; try { return ga(); } catch (e) {} } }`,
+			},
+			{
+				"switch_break_in_try_inside_captured_block",
+				`export function f(x) { switch (x) { case 1: { let a = 1; const ga = () => a; try { if (ga()) break; } catch (e) {} } } return 1; }`,
+			},
+			{
+				"labeled_break_outer_two_captured_blocks_in_try",
+				`export function f(c) { outer: { let a = 1; const ga = () => a; { let b = 2; const gb = () => b; try { if (c) break outer; ga(); gb(); } catch (e) {} } } }`,
+			},
+			{
+				"derived_ctor_return_in_try_catch",
+				`class Base {}
+				export class Sub extends Base {
+					constructor(c) {
+						super();
+						{
+							let a = 1;
+							const ga = () => a;
+							try {
+								if (c) return { ga };
+							} catch (e) {}
+						}
+					}
+				}`,
+			},
+			{
+				"for_of_break_continue_return_in_try_finally",
+				`export function f(xs) {
+					outer: for (let x of xs) {
+						const gx = () => x;
+						try {
+							if (gx() === 1) continue outer;
+							if (gx() === 2) break outer;
+							if (gx() === 3) return gx();
+						} finally {
+							gx();
+						}
+					}
+				}`,
+			},
+			{
+				"for_await_break_return_in_try_finally",
+				`export async function f(xs) {
+					outer: for await (let x of xs) {
+						const gx = () => x;
+						try {
+							if (gx() === 1) break outer;
+							if (gx() === 2) return gx();
+						} finally {
+							gx();
+						}
+					}
+				}`,
+			},
+		}
+		for _, tc := range validModules {
+			t.Run(tc.name, func(t *testing.T) {
+				fn := compileModule(t, tc.src)
+				require.NoError(t, bytecode.Verify(fn))
+			})
+		}
+
+		// Crafted: PopEnv + Jmp inside handler[StackDepth=1] passes because neither can throw.
+		require.NoError(t, bytecode.Verify(&bytecode.Function{
+			NumRegs: 1,
+			Code: []uint32{
+				bytecode.EncodeABx(bytecode.PushEnv, 0, 1),   // pc=0 (depth 0->1)
+				bytecode.EncodeABC(bytecode.Throw, 0, 0, 0),  // pc=1 (depth 1, can throw)
+				bytecode.EncodeABC(bytecode.PopEnv, 0, 0, 0), // pc=2 (depth 1->0, infallible)
+				bytecode.EncodeAsBx(bytecode.Jmp, 0, 1),      // pc=3 (depth 0, infallible -> pc=5)
+				bytecode.EncodeABC(bytecode.PopEnv, 0, 0, 0), // pc=4 (handler at depth 1->0)
+				bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+			},
+			Handlers: []bytecode.Handler{{
+				Start: 1, End: 4, Handler: 4, StackDepth: 1, Kind: bytecode.HandlerCatch, Reg: 0,
+			}},
+		}))
+
+		// Crafted: PopEnv + Throw inside handler[StackDepth=1] MUST STILL be rejected.
+		assertVerifyErr(t, &bytecode.Function{
+			NumRegs: 1,
+			Code: []uint32{
+				bytecode.EncodeABx(bytecode.PushEnv, 0, 1),   // pc=0 (depth 0->1)
+				bytecode.EncodeABC(bytecode.PopEnv, 0, 0, 0), // pc=1 (depth 1->0)
+				bytecode.EncodeABC(bytecode.Throw, 0, 0, 0),  // pc=2 (depth 0 < StackDepth 1!)
+				bytecode.EncodeABC(bytecode.PopEnv, 0, 0, 0), // pc=3 (handler)
+				bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+			},
+			Handlers: []bytecode.Handler{{
+				Start: 1, End: 3, Handler: 3, StackDepth: 1, Kind: bytecode.HandlerCatch, Reg: 0,
+			}},
+		}, "StackDepth 1 exceeds active env depth 0")
+
+		// Crafted: Call inside handler[StackDepth=1] after PopEnv MUST STILL be rejected.
+		assertVerifyErr(t, &bytecode.Function{
+			NumRegs: 3,
+			Code: []uint32{
+				bytecode.EncodeABx(bytecode.PushEnv, 0, 1),   // pc=0
+				bytecode.EncodeABC(bytecode.PopEnv, 0, 0, 0), // pc=1
+				bytecode.EncodeABC(bytecode.Call, 0, 0, 0),   // pc=2 (can throw at depth 0!)
+				bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+			},
+			Handlers: []bytecode.Handler{{
+				Start: 1, End: 3, Handler: 3, StackDepth: 1, Kind: bytecode.HandlerCatch, Reg: 0,
+			}},
+		}, "StackDepth 1 exceeds active env depth 0")
+	})
+
+	// [#5 P1] MapArguments restricted to non-module/non-script, HasArguments=true, and envDepth == 0.
+	t.Run("map_arguments_restrictions", func(t *testing.T) {
+		// Confirmed repro from #65: PushEnv(0) before MapArguments -> OOB slice panic.
+		assertVerifyErr(t, &bytecode.Function{
+			Kind:          bytecode.KindNormal,
+			NumRegs:       3,
+			NumParams:     1,
+			HasArguments:  true,
+			CaptureLayout: bytecode.CaptureLayout{bytecode.NoRegister, 0},
+			Code: []uint32{
+				bytecode.EncodeABx(bytecode.PushEnv, 0, 0),
+				bytecode.EncodeABC(bytecode.MapArguments, 1, 0, 0),
+				bytecode.EncodeAsBx(bytecode.LoadInt, 2, 0),
+				bytecode.EncodeABC(bytecode.GetElem, 0, 1, 2),
+				bytecode.EncodeABC(bytecode.Ret, 0, 0, 0),
+			},
+		}, "MapArguments requires envDepth 0")
+
+		// Conditional PushEnv before MapArguments (minDepth 0, maxDepth 1) rejected.
+		assertVerifyErr(t, &bytecode.Function{
+			Kind:          bytecode.KindNormal,
+			NumRegs:       2,
+			NumParams:     1,
+			HasArguments:  true,
+			CaptureLayout: bytecode.CaptureLayout{0},
+			Code: []uint32{
+				bytecode.EncodeAsBx(bytecode.JmpF, 0, 1),
+				bytecode.EncodeABx(bytecode.PushEnv, 0, 0),
+				bytecode.EncodeABC(bytecode.MapArguments, 1, 0, 0),
+				bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+			},
+		}, "MapArguments requires envDepth 0")
+
+		// MapArguments in KindModule rejected.
+		assertVerifyErr(t, &bytecode.Function{
+			Kind:          bytecode.KindModule,
+			NumRegs:       2,
+			HasArguments:  true,
+			CaptureLayout: bytecode.CaptureLayout{bytecode.NoRegister},
+			Module:        &bytecode.Module{BodyPC: 0},
+			Code: []uint32{
+				bytecode.EncodeABC(bytecode.MapArguments, 0, 0, 0),
+				bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+			},
+		}, "MapArguments is not allowed in module function")
+
+		// MapArguments in KindScript rejected.
+		assertVerifyErr(t, &bytecode.Function{
+			Kind:         bytecode.KindScript,
+			NumRegs:      2,
+			HasArguments: true,
+			Code: []uint32{
+				bytecode.EncodeABC(bytecode.MapArguments, 0, 0, 0),
+				bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+			},
+		}, "MapArguments is not allowed in script function")
+
+		// MapArguments with HasArguments=false rejected.
+		assertVerifyErr(t, &bytecode.Function{
+			Kind:    bytecode.KindNormal,
+			NumRegs: 2,
+			Code: []uint32{
+				bytecode.EncodeABC(bytecode.MapArguments, 0, 0, 0),
+				bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+			},
+		}, "MapArguments requires HasArguments=true")
+
+		// Valid MapArguments at envDepth 0 with HasArguments=true passes.
+		require.NoError(t, bytecode.Verify(&bytecode.Function{
+			Kind:          bytecode.KindNormal,
+			NumRegs:       2,
+			NumParams:     1,
+			HasArguments:  true,
+			CaptureLayout: bytecode.CaptureLayout{0},
+			Code: []uint32{
+				bytecode.EncodeABC(bytecode.MapArguments, 1, 0, 0),
+				bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+			},
+		}))
+
+		// Valid compiled sloppy JS with mapped arguments passes.
+		require.NoError(t, bytecode.Verify(compileScript(t, `
+			function noParams() { return arguments.callee; }
+			function oneParam(a) { arguments[0] = 2; return a; }
+			function dupParams(a, a) { return arguments[1]; }
+			var obj = { m(x) { arguments[0] = 9; return x; } };
+		`)))
+	})
+
+	// [#6 P1] EvalScope/EvalLevel validation: enum bounds, BindImport agreement,
+	// ScopeWith %with binding, and This hidden bindings.
+	t.Run("eval_scope_hardening", func(t *testing.T) {
+		// Sanity-check enum constants match syntax definitions.
+		assert.Equal(t, uint8(7), uint8(syntax.ScopeWith))
+		assert.Equal(t, uint8(8), uint8(syntax.BindImport))
+		assert.Equal(t, uint8(12), uint8(syntax.BindArgs))
+		assert.Equal(t, uint8(2), uint8(syntax.FuncMethod))
+		assert.Equal(t, uint8(7), uint8(syntax.FuncClassStatic))
+
+		callEvalCode := []uint32{
+			bytecode.EncodeABC(bytecode.CallEval, 0, 0, 0), 0,
+			bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+		}
+
+		// Invalid FuncKind / ScopeKind / BindKind rejected.
+		assertVerifyErr(t, &bytecode.Function{
+			NumRegs: 3,
+			Extra: &bytecode.Extra{Evals: []*bytecode.EvalScope{{
+				Var: -1, This: -1, Fields: -1, FuncKind: uint8(syntax.FuncClassStatic) + 1,
+			}}},
+			Code: callEvalCode,
+		}, "invalid FuncKind")
+		assertVerifyErr(t, &bytecode.Function{
+			NumRegs:       3,
+			CaptureLayout: bytecode.CaptureLayout{bytecode.NoRegister},
+			Extra: &bytecode.Extra{Evals: []*bytecode.EvalScope{{
+				Env: &bytecode.EvalLevel{
+					Kind:  uint8(syntax.ScopeWith) + 1,
+					Names: []string{"a"}, Kinds: []uint8{uint8(syntax.BindLet)}, TDZ: []bool{false},
+				},
+				Var: -1, This: -1, Fields: -1,
+			}}},
+			Code: callEvalCode,
+		}, "invalid ScopeKind")
+		assertVerifyErr(t, &bytecode.Function{
+			NumRegs:       3,
+			CaptureLayout: bytecode.CaptureLayout{bytecode.NoRegister},
+			Extra: &bytecode.Extra{Evals: []*bytecode.EvalScope{{
+				Env: &bytecode.EvalLevel{
+					Kind:  uint8(syntax.ScopeBlock),
+					Names: []string{"a"}, Kinds: []uint8{uint8(syntax.BindArgs) + 1}, TDZ: []bool{false},
+				},
+				Var: -1, This: -1, Fields: -1,
+			}}},
+			Code: callEvalCode,
+		}, "invalid BindKind")
+
+		// BindImport on a non-import slot (normal function) rejected.
+		assertVerifyErr(t, &bytecode.Function{
+			NumRegs:       3,
+			CaptureLayout: bytecode.CaptureLayout{bytecode.NoRegister},
+			Extra: &bytecode.Extra{Evals: []*bytecode.EvalScope{{
+				Env: &bytecode.EvalLevel{
+					Kind:  uint8(syntax.ScopeFunction),
+					Names: []string{"fakeImp"}, Kinds: []uint8{uint8(syntax.BindImport)}, TDZ: []bool{false},
+				},
+				Var: -1, This: -1, Fields: -1,
+			}}},
+			Code: callEvalCode,
+		}, "marked BindImport is not a non-namespace module import")
+
+		// Module with slot 0 = local, slot 1 = non-namespace import, slot 2 = namespace import.
+		makeModEval := func(lvl *bytecode.EvalLevel) *bytecode.Function {
+			return &bytecode.Function{
+				Kind:          bytecode.KindModule,
+				NumRegs:       3,
+				CaptureLayout: bytecode.CaptureLayout{bytecode.NoRegister, bytecode.NoRegister, bytecode.NoRegister},
+				Module: &bytecode.Module{
+					BodyPC:  0,
+					Exports: []bytecode.Export{{Name: "loc", Slot: 0}},
+					Links: &bytecode.Links{
+						Requests: []bytecode.Request{{Specifier: "./dep.js"}},
+						Imports: []bytecode.Import{
+							{Request: 0, Name: "imp", Namespace: false, Slot: 1},
+							{Request: 0, Namespace: true, Slot: 2},
+						},
+					},
+				},
+				Extra: &bytecode.Extra{Evals: []*bytecode.EvalScope{{
+					Env: lvl, Var: -1, This: -1, Fields: -1, Strict: true, Module: true,
+				}}},
+				Code: callEvalCode,
+			}
+		}
+
+		// Valid module EvalLevel: slot 0 BindLet, slot 1 BindImport, slot 2 BindImportNS.
+		require.NoError(t, bytecode.Verify(makeModEval(&bytecode.EvalLevel{
+			Kind:  uint8(syntax.ScopeModule),
+			Names: []string{"loc", "imp", "ns"},
+			Kinds: []uint8{uint8(syntax.BindLet), uint8(syntax.BindImport), uint8(syntax.BindImportNS)},
+			TDZ:   []bool{true, false, false},
+		})))
+		// Valid module EvalLevel with empty slot 1 name (not exposed to eval).
+		require.NoError(t, bytecode.Verify(makeModEval(&bytecode.EvalLevel{
+			Kind:  uint8(syntax.ScopeModule),
+			Names: []string{"loc", "", "ns"},
+			Kinds: []uint8{uint8(syntax.BindLet), 0, uint8(syntax.BindImportNS)},
+			TDZ:   []bool{true, false, false},
+		})))
+		// BindImport on local slot 0 rejected.
+		assertVerifyErr(t, makeModEval(&bytecode.EvalLevel{
+			Kind:  uint8(syntax.ScopeModule),
+			Names: []string{"loc", "imp", "ns"},
+			Kinds: []uint8{uint8(syntax.BindImport), uint8(syntax.BindImport), uint8(syntax.BindImportNS)},
+			TDZ:   []bool{false, false, false},
+		}), "marked BindImport is not a non-namespace module import")
+		// BindImport on namespace import slot 2 rejected.
+		assertVerifyErr(t, makeModEval(&bytecode.EvalLevel{
+			Kind:  uint8(syntax.ScopeModule),
+			Names: []string{"loc", "imp", "ns"},
+			Kinds: []uint8{uint8(syntax.BindLet), uint8(syntax.BindImport), uint8(syntax.BindImport)},
+			TDZ:   []bool{false, false, false},
+		}), "marked BindImport is not a non-namespace module import")
+		// BindLet on non-namespace import slot 1 rejected.
+		assertVerifyErr(t, makeModEval(&bytecode.EvalLevel{
+			Kind:  uint8(syntax.ScopeModule),
+			Names: []string{"loc", "imp", "ns"},
+			Kinds: []uint8{uint8(syntax.BindLet), uint8(syntax.BindLet), uint8(syntax.BindImportNS)},
+			TDZ:   []bool{false, false, false},
+		}), "aliases module import slot with non-import BindKind")
+
+		// ScopeWith without %with at slot 0 rejected.
+		assertVerifyErr(t, &bytecode.Function{
+			NumRegs: 3,
+			Extra: &bytecode.Extra{Evals: []*bytecode.EvalScope{{
+				Env: &bytecode.EvalLevel{Kind: uint8(syntax.ScopeWith)},
+				Var: -1, This: -1, Fields: -1,
+			}}},
+			Code: []uint32{
+				bytecode.EncodeABx(bytecode.PushEnv, 0, 1),
+				bytecode.EncodeABC(bytecode.CallEval, 0, 0, 0), 0,
+				bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+			},
+		}, "ScopeWith missing %with binding at slot 0")
+		assertVerifyErr(t, &bytecode.Function{
+			NumRegs: 3,
+			Extra: &bytecode.Extra{Evals: []*bytecode.EvalScope{{
+				Env: &bytecode.EvalLevel{
+					Kind:  uint8(syntax.ScopeWith),
+					Names: []string{"other"}, Kinds: []uint8{uint8(syntax.BindHidden)}, TDZ: []bool{false},
+				},
+				Var: -1, This: -1, Fields: -1,
+			}}},
+			Code: []uint32{
+				bytecode.EncodeABx(bytecode.PushEnv, 0, 1),
+				bytecode.EncodeABC(bytecode.CallEval, 0, 0, 0), 0,
+				bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+			},
+		}, "ScopeWith missing %with binding at slot 0")
+		// ScopeWith with %with at slot 0 passes.
+		require.NoError(t, bytecode.Verify(&bytecode.Function{
+			NumRegs: 3,
+			Extra: &bytecode.Extra{Evals: []*bytecode.EvalScope{{
+				Env: &bytecode.EvalLevel{
+					Kind:  uint8(syntax.ScopeWith),
+					Names: []string{"%with"}, Kinds: []uint8{uint8(syntax.BindHidden)}, TDZ: []bool{false},
+				},
+				Var: -1, This: -1, Fields: -1,
+			}}},
+			Code: []uint32{
+				bytecode.EncodeABx(bytecode.PushEnv, 0, 1),
+				bytecode.EncodeABC(bytecode.CallEval, 0, 0, 0), 0,
+				bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+			},
+		}))
+
+		// This >= 0 missing %newtarget rejected.
+		assertVerifyErr(t, &bytecode.Function{
+			NumRegs:       3,
+			CaptureLayout: bytecode.CaptureLayout{bytecode.NoRegister},
+			Extra: &bytecode.Extra{Evals: []*bytecode.EvalScope{{
+				Env: &bytecode.EvalLevel{
+					Kind:  uint8(syntax.ScopeFunction),
+					Names: []string{"a"}, Kinds: []uint8{uint8(syntax.BindVar)}, TDZ: []bool{false},
+				},
+				Var: -1, This: 0, Fields: -1, FuncKind: uint8(syntax.FuncNormal),
+			}}},
+			Code: callEvalCode,
+		}, "missing %newtarget binding")
+
+		// Method/getter/setter/ctor/fields/static FuncKind missing %home rejected.
+		for _, fk := range []syntax.FuncKind{
+			syntax.FuncMethod, syntax.FuncGetter, syntax.FuncSetter,
+			syntax.FuncClassConstructor, syntax.FuncClassFields, syntax.FuncClassStatic,
+		} {
+			assertVerifyErr(t, &bytecode.Function{
+				NumRegs:       3,
+				CaptureLayout: bytecode.CaptureLayout{bytecode.NoRegister},
+				Extra: &bytecode.Extra{Evals: []*bytecode.EvalScope{{
+					Env: &bytecode.EvalLevel{
+						Kind:  uint8(syntax.ScopeFunction),
+						Names: []string{"%newtarget"}, Kinds: []uint8{uint8(syntax.BindHidden)}, TDZ: []bool{false},
+					},
+					Var: -1, This: 0, Fields: -1, FuncKind: uint8(fk),
+				}}},
+				Code: callEvalCode,
+			}, "missing %home binding")
+		}
+
+		// Derived constructor missing %this or %callee rejected; having all 4 passes.
+		assertVerifyErr(t, &bytecode.Function{
+			NumRegs:       3,
+			CaptureLayout: bytecode.CaptureLayout{bytecode.NoRegister, bytecode.NoRegister, bytecode.NoRegister},
+			Extra: &bytecode.Extra{Evals: []*bytecode.EvalScope{{
+				Env: &bytecode.EvalLevel{
+					Kind:  uint8(syntax.ScopeFunction),
+					Names: []string{"%newtarget", "%home", "%callee"},
+					Kinds: []uint8{uint8(syntax.BindHidden), uint8(syntax.BindHidden), uint8(syntax.BindHidden)},
+					TDZ:   []bool{false, false, false},
+				},
+				Var: -1, This: 0, Fields: -1, FuncKind: uint8(syntax.FuncClassConstructor), Derived: true,
+			}}},
+			Code: callEvalCode,
+		}, "missing %this binding")
+		assertVerifyErr(t, &bytecode.Function{
+			NumRegs:       3,
+			CaptureLayout: bytecode.CaptureLayout{bytecode.NoRegister, bytecode.NoRegister, bytecode.NoRegister},
+			Extra: &bytecode.Extra{Evals: []*bytecode.EvalScope{{
+				Env: &bytecode.EvalLevel{
+					Kind:  uint8(syntax.ScopeFunction),
+					Names: []string{"%newtarget", "%home", "%this"},
+					Kinds: []uint8{uint8(syntax.BindHidden), uint8(syntax.BindHidden), uint8(syntax.BindHidden)},
+					TDZ:   []bool{false, false, true},
+				},
+				Var: -1, This: 0, Fields: -1, FuncKind: uint8(syntax.FuncClassConstructor), Derived: true,
+			}}},
+			Code: callEvalCode,
+		}, "missing %callee binding")
+		require.NoError(t, bytecode.Verify(&bytecode.Function{
+			NumRegs:       3,
+			CaptureLayout: bytecode.CaptureLayout{bytecode.NoRegister, bytecode.NoRegister, bytecode.NoRegister, bytecode.NoRegister},
+			Extra: &bytecode.Extra{Evals: []*bytecode.EvalScope{{
+				Env: &bytecode.EvalLevel{
+					Kind:  uint8(syntax.ScopeFunction),
+					Names: []string{"%newtarget", "%home", "%this", "%callee"},
+					Kinds: []uint8{uint8(syntax.BindHidden), uint8(syntax.BindHidden), uint8(syntax.BindHidden), uint8(syntax.BindHidden)},
+					TDZ:   []bool{false, false, true, false},
+				},
+				Var: -1, This: 0, Fields: -1, FuncKind: uint8(syntax.FuncClassConstructor), Derived: true,
+			}}},
+			Code: callEvalCode,
+		}))
+
+		// Valid real compiled JS eval call sites across all scope/function forms must pass.
+		require.NoError(t, bytecode.Verify(compileScript(t, `
+			eval("1");
+			const topArrow = () => eval("1");
+			function sloppyFn(a, b = eval("a")) {
+				let l = 1;
+				with ({ p: 2 }) {
+					eval("p + l + b");
+				}
+				try { throw 1; } catch (e) { eval("e"); }
+				return () => eval("eval('new.target')");
+			}
+			function strictFn() { "use strict"; return eval("new.target"); }
+			var obj = {
+				m() { return eval("super.x"); },
+				get g() { return eval("super.x"); },
+				set s(v) { eval("super.x = v"); },
+			};
+			class Base { constructor() { eval("new.target"); } }
+			class Sub extends Base {
+				f = eval("super.x");
+				static sf = eval("super.y");
+				static { eval("super.y"); }
+				constructor() {
+					eval("super()");
+					eval("this.f");
+				}
+			}
+		`)))
+		require.NoError(t, bytecode.Verify(compileModule(t, `
+			import { a } from "./dep.js";
+			import * as ns from "./ns.js";
+			const local = 1;
+			eval("a + ns.x + local");
+			export function f() { return eval("a + local + new.target"); }
+			export const arrow = () => eval("a");
+		`)))
+	})
+
+	// [#13 P2] Aligned maxPackedDepth = 255: real compiled JS with 130 nested captured
+	// lexical scopes around yield, await, and eval passes Verify().
+	t.Run("deep_nested_scopes_above_127", func(t *testing.T) {
+		buildDeep := func(header, inner, footer string, depth int) string {
+			var sb strings.Builder
+			sb.WriteString(header)
+			for i := range depth {
+				sb.WriteString("{ let v")
+				sb.WriteString(strconv.Itoa(i))
+				sb.WriteString(" = ")
+				sb.WriteString(strconv.Itoa(i))
+				sb.WriteString("; const g")
+				sb.WriteString(strconv.Itoa(i))
+				sb.WriteString(" = () => v")
+				sb.WriteString(strconv.Itoa(i))
+				sb.WriteString("; ")
+			}
+			sb.WriteString(inner)
+			for range depth {
+				sb.WriteString(" }")
+			}
+			sb.WriteString(footer)
+			return sb.String()
+		}
+		require.NoError(t, bytecode.Verify(compileModule(t, buildDeep("export function* gen() { ", "yield g0();", " }", 130))))
+		require.NoError(t, bytecode.Verify(compileModule(t, buildDeep("export async function af() { ", "return await g0();", " }", 130))))
+		require.NoError(t, bytecode.Verify(compileModule(t, buildDeep("export function ev() { ", `return eval("v0");`, " }", 130))))
+	})
+
+	// Verify the entire bench/corpus differential JS suite passes Verify() with zero false positives.
+	t.Run("bench_corpus", func(t *testing.T) {
+		paths, err := filepath.Glob(filepath.Join("..", "bench", "corpus", "*.js"))
+		require.NoError(t, err)
+		require.NotEmpty(t, paths)
+		for _, p := range paths {
+			t.Run(filepath.Base(p), func(t *testing.T) {
+				src, err := os.ReadFile(p)
+				require.NoError(t, err)
+				if m, perr := syntax.ParseModule(p, string(src), syntax.Options{}); perr == nil {
+					fn, cerr := compiler.CompileModule(m)
+					require.NoError(t, cerr)
+					require.NoError(t, bytecode.Verify(fn))
+					return
+				}
+				s, serr := syntax.ParseScript(p, string(src), syntax.Options{})
+				require.NoError(t, serr)
+				fn, cerr := compiler.CompileScript(s)
+				require.NoError(t, cerr)
+				require.NoError(t, bytecode.Verify(fn))
+			})
+		}
 	})
 }

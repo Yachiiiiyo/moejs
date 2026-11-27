@@ -602,6 +602,113 @@ func TestCompileTSAuditRegressionsRuntime(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, int64(1234), gv)
 	})
+
+	t.Run("ternary and switch arrows execute accurately", func(t *testing.T) {
+		mod, err := moejs.CompileTS("ternary_arrow.ts", `
+			export function run(cond: boolean): Record<string, unknown> {
+				const a = 10;
+				const f1 = cond ? (a) : b => b + 1;
+				const f2 = cond ? (a): number => a + 1 : 0;
+				const f3 = cond ? <number>(a) : b => b + 2;
+				let sw = 0;
+				switch (a) {
+					case (a): b => b; sw = 42; break;
+				}
+				return {
+					t1Val: typeof f1 === "function" ? f1(5) : f1,
+					t2Val: typeof f2 === "function" ? f2(5) : f2,
+					t3Val: typeof f3 === "function" ? f3(5) : f3,
+					sw,
+				};
+			}
+		`)
+		require.NoError(t, err)
+		rt := moejs.NewRuntime(moejs.Options{})
+		require.NoError(t, rt.Load(mod))
+		h, err := mod.Hook("run")
+		require.NoError(t, err)
+
+		resTrue, err := rt.Call(h, moejs.Bool(true))
+		require.NoError(t, err)
+		gTrue, err := rt.ToGo(resTrue)
+		require.NoError(t, err)
+		assert.Equal(t, map[string]any{"t1Val": int64(10), "t2Val": int64(6), "t3Val": int64(10), "sw": int64(42)}, gTrue)
+
+		resFalse, err := rt.Call(h, moejs.Bool(false))
+		require.NoError(t, err)
+		gFalse, err := rt.ToGo(resFalse)
+		require.NoError(t, err)
+		assert.Equal(t, map[string]any{"t1Val": int64(6), "t2Val": int64(0), "t3Val": int64(7), "sw": int64(42)}, gFalse)
+	})
+
+	t.Run("wrapped export default with same name as interface preserves runtime export", func(t *testing.T) {
+		cases := []struct {
+			name string
+			src  string
+		}{
+			{"parenthesized", "interface Foo { a: number }\nexport default (Foo);"},
+			{"as any", "interface Foo { a: number }\nexport default Foo as any;"},
+			{"satisfies any", "interface Foo { a: number }\nexport default Foo satisfies any;"},
+			{"non-null", "interface Foo { a: number }\nexport default Foo!;"},
+			{"angle", "interface Foo { a: number }\nexport default <any>Foo;"},
+			{"instantiation", "interface Foo { a: number }\nexport default Foo<number>;"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				mod, err := moejs.CompileTS("wrap.ts", tc.src)
+				require.NoError(t, err)
+				assert.Equal(t, []string{"default"}, mod.Exports())
+
+				rt := moejs.NewRuntime(moejs.Options{})
+				require.NoError(t, rt.SetGlobal("Foo", moejs.Int(99)))
+				require.NoError(t, rt.Load(mod))
+				def, ok := rt.Export("default")
+				require.True(t, ok)
+				gv, err := rt.ToGo(def)
+				require.NoError(t, err)
+				assert.Equal(t, int64(99), gv)
+			})
+		}
+	})
+
+	t.Run("CompileTS and CompileScriptTS preserve callee descriptions in TypeError", func(t *testing.T) {
+		mod, err := moejs.CompileTS("callee.ts", `
+			const obj: { foo?: () => void } = {};
+			export function run(): void {
+				(obj as any).foo();
+			}
+			export function runDirect(): void {
+				obj.foo!();
+			}
+		`)
+		require.NoError(t, err)
+		rt := moejs.NewRuntime(moejs.Options{})
+		require.NoError(t, rt.Load(mod))
+
+		h1, err := mod.Hook("run")
+		require.NoError(t, err)
+		_, err = rt.Call(h1)
+		var exc1 *moejs.Exception
+		require.ErrorAs(t, err, &exc1)
+		assert.Contains(t, exc1.Error(), "obj.foo is not a function")
+
+		h2, err := mod.Hook("runDirect")
+		require.NoError(t, err)
+		_, err = rt.Call(h2)
+		var exc2 *moejs.Exception
+		require.ErrorAs(t, err, &exc2)
+		assert.Contains(t, exc2.Error(), "obj.foo is not a function")
+
+		sc, err := moejs.CompileScriptTS("callee_script.ts", `
+			const obj: { bar?: () => void } = {};
+			obj.bar!();
+		`)
+		require.NoError(t, err)
+		_, err = rt.RunScript(sc)
+		var exc3 *moejs.Exception
+		require.ErrorAs(t, err, &exc3)
+		assert.Contains(t, exc3.Error(), "obj.bar is not a function")
+	})
 }
 
 func TestCompileTSRealXLyraPlugins(t *testing.T) {

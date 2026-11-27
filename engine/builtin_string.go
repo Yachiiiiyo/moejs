@@ -343,7 +343,28 @@ func stringProtoIndexOf(r *Realm, this Value, args []Value) (Value, error) {
 	if err != nil {
 		return Undefined(), err
 	}
-	return IntValue(s.IndexOf(search, clampPos(pos, s.Len()))), nil
+	from := clampPos(pos, s.Len())
+	if search.Len() > 0 && from <= s.Len()-search.Len() {
+		if s.kind >= strRope && s.flat.Load() == nil {
+			if err := r.checkBulkWork(int64(s.Len())); err != nil {
+				return Undefined(), err
+			}
+		} else if s.Len()-from >= interruptStride {
+			if err := r.CheckInterrupt(); err != nil {
+				return Undefined(), err
+			}
+		}
+		idx := s.IndexOf(search, from)
+		scanned := s.Len() - from
+		if idx >= 0 {
+			scanned = idx - from + search.Len()
+		}
+		if err := r.checkBulkWork(int64(scanned)); err != nil {
+			return Undefined(), err
+		}
+		return IntValue(idx), nil
+	}
+	return IntValue(s.IndexOf(search, from)), nil
 }
 
 func stringProtoLastIndexOf(r *Realm, this Value, args []Value) (Value, error) {
@@ -363,7 +384,30 @@ func stringProtoLastIndexOf(r *Realm, this Value, args []Value) (Value, error) {
 	if numPos == numPos {
 		pos = ToIntegerOrInfinityFloat(numPos)
 	}
-	return IntValue(lastIndexOfString(s, search, clampPos(pos, s.Len()))), nil
+	start := clampPos(pos, s.Len())
+	if m := search.Len(); m > 0 {
+		if eff := min(start, s.Len()-m); eff >= 0 {
+			if s.kind >= strRope && s.flat.Load() == nil {
+				if err := r.checkBulkWork(int64(s.Len())); err != nil {
+					return Undefined(), err
+				}
+			} else if eff+m >= interruptStride {
+				if err := r.CheckInterrupt(); err != nil {
+					return Undefined(), err
+				}
+			}
+			idx := lastIndexOfString(s, search, start)
+			scanned := eff + m
+			if idx >= 0 {
+				scanned = eff - idx + m
+			}
+			if err := r.checkBulkWork(int64(scanned)); err != nil {
+				return Undefined(), err
+			}
+			return IntValue(idx), nil
+		}
+	}
+	return IntValue(lastIndexOfString(s, search, start)), nil
 }
 
 // searchStringArg coerces the searchString argument of includes/startsWith/
@@ -392,7 +436,28 @@ func stringProtoIncludes(r *Realm, this Value, args []Value) (Value, error) {
 	if err != nil {
 		return Undefined(), err
 	}
-	return Bool(s.IndexOf(search, clampPos(pos, s.Len())) >= 0), nil
+	from := clampPos(pos, s.Len())
+	if search.Len() > 0 && from <= s.Len()-search.Len() {
+		if s.kind >= strRope && s.flat.Load() == nil {
+			if err := r.checkBulkWork(int64(s.Len())); err != nil {
+				return Undefined(), err
+			}
+		} else if s.Len()-from >= interruptStride {
+			if err := r.CheckInterrupt(); err != nil {
+				return Undefined(), err
+			}
+		}
+		idx := s.IndexOf(search, from)
+		scanned := s.Len() - from
+		if idx >= 0 {
+			scanned = idx - from + search.Len()
+		}
+		if err := r.checkBulkWork(int64(scanned)); err != nil {
+			return Undefined(), err
+		}
+		return Bool(idx >= 0), nil
+	}
+	return Bool(s.IndexOf(search, from) >= 0), nil
 }
 
 func stringProtoStartsWith(r *Realm, this Value, args []Value) (Value, error) {
@@ -408,7 +473,13 @@ func stringProtoStartsWith(r *Realm, this Value, args []Value) (Value, error) {
 	if err != nil {
 		return Undefined(), err
 	}
-	return Bool(hasSubstringAt(s, search, clampPos(pos, s.Len()))), nil
+	at := clampPos(pos, s.Len())
+	if m := search.Len(); m >= interruptStride && at <= s.Len()-m {
+		if err := r.checkBulkWork(int64(m)); err != nil {
+			return Undefined(), err
+		}
+	}
+	return Bool(hasSubstringAt(s, search, at)), nil
 }
 
 func stringProtoEndsWith(r *Realm, this Value, args []Value) (Value, error) {
@@ -428,6 +499,11 @@ func stringProtoEndsWith(r *Realm, this Value, args []Value) (Value, error) {
 	start := clampPos(end, n) - search.Len()
 	if start < 0 {
 		return False(), nil
+	}
+	if m := search.Len(); m >= interruptStride {
+		if err := r.checkBulkWork(int64(m)); err != nil {
+			return Undefined(), err
+		}
 	}
 	return Bool(hasSubstringAt(s, search, start)), nil
 }
@@ -535,15 +611,30 @@ func stringProtoToUpperCase(r *Realm, this Value, args []Value) (Value, error) {
 // from the Unicode tables plus the unconditional special casings (U+0130)
 // and the Final_Sigma context rule.
 func stringToLower(r *Realm, s *String) (*String, error) {
+	if r != nil && s.kind >= strRope && s.flat.Load() == nil {
+		if err := r.checkBulkWork(int64(s.Len())); err != nil {
+			return nil, err
+		}
+	}
 	f := s.flatten()
 	if f.kind == strASCII {
 		str := f.asciiStr()
+		if r != nil {
+			if err := r.checkBulkWork(int64(len(str))); err != nil {
+				return nil, err
+			}
+		}
 		i := 0
 		for i < len(str) && (str[i] < 'A' || str[i] > 'Z') {
 			i++
 		}
 		if i == len(str) {
 			return f, nil
+		}
+		if r != nil {
+			if err := r.charge(int64(len(str)) + allocStringHdr); err != nil {
+				return nil, err
+			}
 		}
 		out, b := newASCIIBuf(len(str))
 		copy(b, str)
@@ -555,11 +646,18 @@ func stringToLower(r *Realm, s *String) (*String, error) {
 		return out, nil
 	}
 	u := f.utf16Slice()
+	if r != nil {
+		if err := r.charge(int64(len(u))*2 + allocStringHdr); err != nil {
+			return nil, err
+		}
+	}
 	var sb StringBuilder
 	sb.Grow(len(u))
-	for i := 0; i < len(u); i++ {
-		if err := interruptEvery(r, int64(i)); err != nil {
-			return nil, err
+	for i, steps := 0, int64(0); i < len(u); i, steps = i+1, steps+1 {
+		if r != nil {
+			if err := interruptEvery(r, steps); err != nil {
+				return nil, err
+			}
 		}
 		c := u[i]
 		if c < 0x80 {
@@ -592,15 +690,30 @@ func stringToLower(r *Realm, s *String) (*String, error) {
 // unconditional SpecialCasing expansions (ß -> SS, ligatures, Greek with
 // ypogegrammeni, ...).
 func stringToUpper(r *Realm, s *String) (*String, error) {
+	if r != nil && s.kind >= strRope && s.flat.Load() == nil {
+		if err := r.checkBulkWork(int64(s.Len())); err != nil {
+			return nil, err
+		}
+	}
 	f := s.flatten()
 	if f.kind == strASCII {
 		str := f.asciiStr()
+		if r != nil {
+			if err := r.checkBulkWork(int64(len(str))); err != nil {
+				return nil, err
+			}
+		}
 		i := 0
 		for i < len(str) && (str[i] < 'a' || str[i] > 'z') {
 			i++
 		}
 		if i == len(str) {
 			return f, nil
+		}
+		if r != nil {
+			if err := r.charge(int64(len(str)) + allocStringHdr); err != nil {
+				return nil, err
+			}
 		}
 		out, b := newASCIIBuf(len(str))
 		copy(b, str)
@@ -612,11 +725,18 @@ func stringToUpper(r *Realm, s *String) (*String, error) {
 		return out, nil
 	}
 	u := f.utf16Slice()
+	if r != nil {
+		if err := r.charge(int64(len(u))*2 + allocStringHdr); err != nil {
+			return nil, err
+		}
+	}
 	var sb StringBuilder
 	sb.Grow(len(u) + 4)
-	for i := 0; i < len(u); i++ {
-		if err := interruptEvery(r, int64(i)); err != nil {
-			return nil, err
+	for i, steps := 0, int64(0); i < len(u); i, steps = i+1, steps+1 {
+		if r != nil {
+			if err := interruptEvery(r, steps); err != nil {
+				return nil, err
+			}
 		}
 		c := u[i]
 		if c < 0x80 {
@@ -732,42 +852,72 @@ var specialUpperTable = map[rune]string{
 // --- trimming -------------------------------------------------------------------------
 
 // trimString implements the TrimString abstract operation.
-func trimString(s *String, start, end bool) *String {
+func trimString(r *Realm, s *String, start, end bool) (*String, error) {
+	if r != nil && s.kind >= strRope && s.flat.Load() == nil {
+		if err := r.checkBulkWork(int64(s.Len())); err != nil {
+			return nil, err
+		}
+	}
 	f := s.flatten()
 	n := f.Len()
 	a, b := 0, n
+	var steps int64
 	if f.kind == strASCII {
 		str := f.asciiStr()
 		if start {
 			for a < b && isASCIIWhitespace(str[a]) {
+				if r != nil {
+					if err := interruptEvery(r, steps); err != nil {
+						return nil, err
+					}
+				}
 				a++
+				steps++
 			}
 		}
 		if end {
 			for b > a && isASCIIWhitespace(str[b-1]) {
+				if r != nil {
+					if err := interruptEvery(r, steps); err != nil {
+						return nil, err
+					}
+				}
 				b--
+				steps++
 			}
 		}
 	} else {
 		u := f.utf16Slice()
 		if start {
 			for a < b && isJSWhitespace(u[a]) {
+				if r != nil {
+					if err := interruptEvery(r, steps); err != nil {
+						return nil, err
+					}
+				}
 				a++
+				steps++
 			}
 		}
 		if end {
 			for b > a && isJSWhitespace(u[b-1]) {
+				if r != nil {
+					if err := interruptEvery(r, steps); err != nil {
+						return nil, err
+					}
+				}
 				b--
+				steps++
 			}
 		}
 	}
 	if a == 0 && b == n {
 		if s.kind == strRope || f.kind == strASCII {
-			return f
+			return f, nil
 		}
-		return s
+		return s, nil
 	}
-	return f.Substring(a, b)
+	return f.Substring(a, b), nil
 }
 
 func isASCIIWhitespace(c byte) bool { return c == ' ' || (c >= 0x09 && c <= 0x0D) }
@@ -777,7 +927,11 @@ func stringProtoTrim(r *Realm, this Value, args []Value) (Value, error) {
 	if err != nil {
 		return Undefined(), err
 	}
-	return StringValue(trimString(s, true, true)), nil
+	out, err := trimString(r, s, true, true)
+	if err != nil {
+		return Undefined(), err
+	}
+	return StringValue(out), nil
 }
 
 func stringProtoTrimStart(r *Realm, this Value, args []Value) (Value, error) {
@@ -785,7 +939,11 @@ func stringProtoTrimStart(r *Realm, this Value, args []Value) (Value, error) {
 	if err != nil {
 		return Undefined(), err
 	}
-	return StringValue(trimString(s, true, false)), nil
+	out, err := trimString(r, s, true, false)
+	if err != nil {
+		return Undefined(), err
+	}
+	return StringValue(out), nil
 }
 
 func stringProtoTrimEnd(r *Realm, this Value, args []Value) (Value, error) {
@@ -793,7 +951,11 @@ func stringProtoTrimEnd(r *Realm, this Value, args []Value) (Value, error) {
 	if err != nil {
 		return Undefined(), err
 	}
-	return StringValue(trimString(s, false, true)), nil
+	out, err := trimString(r, s, false, true)
+	if err != nil {
+		return Undefined(), err
+	}
+	return StringValue(out), nil
 }
 
 // --- building --------------------------------------------------------------------------
@@ -1138,9 +1300,17 @@ func stringProtoSplit(r *Realm, this Value, args []Value) (Value, error) {
 // splitByString splits s at every occurrence of the non-empty sep, checking
 // the interrupt flag every interruptStride pieces.
 func splitByString(r *Realm, s, sep *String, lim uint32) (*Object, error) {
+	if s.kind >= strRope && s.flat.Load() == nil {
+		if err := r.checkBulkWork(int64(s.Len())); err != nil {
+			return nil, err
+		}
+	}
 	sf, sepf := s.flatten(), sep.flatten()
 	if sf.kind == strASCII && sepf.kind == strASCII {
 		str, sp := sf.asciiStr(), sepf.asciiStr()
+		if err := r.checkBulkWork(int64(len(str))); err != nil {
+			return nil, err
+		}
 		count := strings.Count(str, sp) + 1
 		if uint32(count) > lim {
 			count = int(lim)
@@ -1176,9 +1346,20 @@ func splitByString(r *Realm, s, sep *String, lim uint32) (*Object, error) {
 	var items []Value
 	p := 0
 	for {
+		if s.Len()-p >= interruptStride {
+			if err := r.CheckInterrupt(); err != nil {
+				return nil, err
+			}
+		}
 		q := s.IndexOf(sep, p)
 		if q < 0 {
+			if err := r.checkBulkWork(int64(s.Len() - p)); err != nil {
+				return nil, err
+			}
 			break
+		}
+		if err := r.checkBulkWork(int64(q - p + sep.Len())); err != nil {
+			return nil, err
 		}
 		var err error
 		if items, err = r.appendCharged(items, StringValue(s.Substring(p, q))); err != nil {
@@ -1259,6 +1440,9 @@ func stringReplace(r *Realm, this Value, args []Value, all bool) (Value, error) 
 		}
 	}
 	n, m := s.Len(), search.Len()
+	if err := r.checkBulkWork(int64(n)); err != nil {
+		return Undefined(), err
+	}
 	first := s.IndexOf(search, 0)
 	if first < 0 {
 		if s.kind == strRope {
@@ -1267,6 +1451,13 @@ func stringReplace(r *Realm, this Value, args []Value, all bool) (Value, error) 
 			}
 		}
 		return StringValue(s), nil
+	}
+	cost := int64(n) + allocStringHdr
+	if !s.IsASCII() || (!functional && !tmpl.IsASCII()) {
+		cost = int64(n)*2 + allocStringHdr
+	}
+	if err := r.charge(cost); err != nil {
+		return Undefined(), err
 	}
 	var sb StringBuilder
 	sb.Grow(n + 16)

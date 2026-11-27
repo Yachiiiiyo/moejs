@@ -1082,3 +1082,265 @@ func TestTSP2Fixes(t *testing.T) {
 		assert.Empty(t, m.Requests)
 	})
 }
+
+func TestTSSecondPassAuditFixes(t *testing.T) {
+	t.Run("#7 single-pass type alias avoids O(2^N) backtracking at N=25", func(t *testing.T) {
+		const n = 25
+		src := strings.Repeat("type T<A = { [() => { ", n) + "type Z = 1;" + strings.Repeat(" }]: 1 }> = 1;", n)
+		start := time.Now()
+		_, err := ParseModuleTS("alias_dos.ts", src, Options{})
+		elapsed := time.Since(start)
+		require.NoError(t, err)
+		assert.Less(t, elapsed, 50*time.Millisecond, "nested type alias must parse linearly, took %v", elapsed)
+
+		expSrc := "export " + src
+		start = time.Now()
+		m, err := ParseModuleTS("exp_alias_dos.ts", expSrc, Options{})
+		elapsed = time.Since(start)
+		require.NoError(t, err)
+		assert.Empty(t, m.Exports)
+		assert.Less(t, elapsed, 50*time.Millisecond, "nested export type alias must parse linearly, took %v", elapsed)
+
+		// Contextual JS uses of `type` must still fall back cleanly.
+		parseModuleTS(t, `
+			let type = 1, a = 2, b = 3;
+			type = 2;
+			const r1 = type < a && b > 1;
+			type
+			a = 4;
+		`)
+	})
+
+	t.Run("#8 ternary and switch case colon disambiguation vs typed arrows", func(t *testing.T) {
+		// All valid JS/TS forms that used to hijack enclosing `:` as arrow return type.
+		m := parseModuleTS(t, `
+			declare const cond: boolean;
+			declare const cond2: boolean;
+			declare const f: any;
+			declare const async: any;
+			let x = 0, a = 1, b = 2;
+			export const t1 = cond ? (a) : b => b + 1;
+			export const t2 = cond ? (a): number => a + 1 : 0;
+			export const t3 = cond ? (a = 2) : b => b + 1;
+			export const t4 = cond ? ({ a }) : b => b + 1;
+			export const t5 = cond ? ([a]) : b => b + 1;
+			export const t6 = cond ? async(a) : b => b + 1;
+			export const t7 = cond ? async (a): Promise<number> => a + 1 : 0;
+			export const t8 = cond ? <number>(a) : b => b + 1;
+			export const t9 = cond ? <T>(v: T): T => v : 0;
+			export const t10 = cond ? async < a > (b) : c => c;
+			export const t11 = cond ? async <T>(v: T): Promise<T> => v : 0;
+			export const t12 = cond ? x = (a) : b => b + 1;
+			export const t13 = cond ? (v) => (a) : b => b + 1;
+			export const t14 = cond ? (v): number => { const inner = (y): string => "ok"; return v + inner(1).length; } : 0;
+			export const t15 = cond ? (v): number => ({ g: (y): string => "ok" }).g(v).length : 0;
+			export const t16 = cond ? f((v): number => v) : 0;
+			export const t17 = cond ? [(v): number => v] : 0;
+			export const t18 = cond ? { g: (v): number => v } : 0;
+			export const t19 = cond ? (x = (y): number => y) : b => b;
+			export const t20 = cond ? cond2 ? x : (a) : b => b + 1;
+			export async function tAsync() {
+				return cond ? async(a = await 1) : b => b + 1;
+			}
+			export function tSwitch(v: any) {
+				switch (v) {
+					case (a): b => b;
+					case 1, (a): b => b;
+					case (a): number => a + 1: break;
+					case (a): number => a + 1, 2: break;
+					case (a): b => b
+				}
+			}
+		`)
+		assert.NotEmpty(t, m.Exports)
+
+		// Verify t1 parsed as CondExpr{Cons: Ident(a), Alt: Function(b => b + 1)}
+		// and t2 parsed as CondExpr{Cons: Function((a) => a + 1), Alt: NumberLit(0)}.
+		conds := make(map[string]*CondExpr)
+		Inspect(m, func(n Node) bool {
+			if vd, ok := n.(*VarDecl); ok {
+				for _, d := range vd.Decls {
+					if id, ok := d.Target.(*Ident); ok {
+						if ce, ok := d.Init.(*CondExpr); ok {
+							conds[id.Name] = ce
+						}
+					}
+				}
+			}
+			return true
+		})
+		require.Contains(t, conds, "t1")
+		_, t1ConsIsIdent := conds["t1"].Cons.(*Ident)
+		_, t1AltIsFunc := conds["t1"].Alt.(*Function)
+		assert.True(t, t1ConsIsIdent, "t1 cons must be Ident(a)")
+		assert.True(t, t1AltIsFunc, "t1 alt must be arrow Function")
+
+		require.Contains(t, conds, "t2")
+		_, t2ConsIsFunc := conds["t2"].Cons.(*Function)
+		_, t2AltIsNum := conds["t2"].Alt.(*NumberLit)
+		assert.True(t, t2ConsIsFunc, "t2 cons must be typed arrow Function")
+		assert.True(t, t2AltIsNum, "t2 alt must be NumberLit(0)")
+	})
+
+	t.Run("#9 export default preserves parenthesized and TS-wrapped identifiers", func(t *testing.T) {
+		elided := parseModuleTS(t, `
+			interface Foo { a: number }
+			export default Foo;
+		`)
+		assert.Empty(t, elided.Exports)
+
+		preserved := []struct {
+			name string
+			src  string
+		}{
+			{"parenthesized", "interface Foo { a: number }\nexport default (Foo);"},
+			{"as assertion", "interface Foo { a: number }\nexport default Foo as any;"},
+			{"satisfies", "interface Foo { a: number }\nexport default Foo satisfies any;"},
+			{"non-null", "interface Foo { a: number }\nexport default Foo!;"},
+			{"angle assertion", "interface Foo { a: number }\nexport default <any>Foo;"},
+			{"instantiation", "interface Foo { a: number }\nexport default Foo<number>;"},
+		}
+		for _, tc := range preserved {
+			t.Run(tc.name, func(t *testing.T) {
+				m := parseModuleTS(t, tc.src)
+				require.Len(t, m.Exports, 1, "wrapped export default must be preserved: %s", tc.src)
+				assert.Equal(t, "default", m.Exports[0].Name)
+			})
+		}
+	})
+
+	t.Run("#10 skipTSBalancedExpr handles .as / ?.as / .satisfies / ?.satisfies", func(t *testing.T) {
+		parseModuleTS(t, `
+			type F1 = ({ [obj.as]: a }: any) => void;
+			type F2 = ({ [obj?.as]: a }: any) => void;
+			type F3 = ({ [obj.satisfies]: a }: any) => void;
+			type F4 = ({ [obj?.satisfies]: a }: any) => void;
+			declare function f(x?: any = obj.as, y?: any = obj?.as, z?: any = obj.satisfies, w?: any = obj?.satisfies): void;
+			declare function g(x?: any = obj.as as number, y?: any = obj?.satisfies satisfies number): void;
+			declare global {
+				const s = ` + "`${obj.as} ${obj?.satisfies}`" + `;
+			}
+		`)
+	})
+
+	t.Run("#14 skipTSBalancedBraces handles regex literals with quotes/braces/backticks", func(t *testing.T) {
+		parseModuleTS(t, `
+			declare global {
+				const r1 = /}/;
+				const r2 = /'/;
+				const r3 = /"/;
+				const r4 = /` + "`" + `/;
+				const r5 = /}[a-z]'` + "`" + `"/gi;
+			}
+			declare module "m" {
+				export const re = /}/;
+				export { Foo as default };
+			}
+			declare class C {
+				readonly as: number;
+				readonly satisfies: string;
+			}
+		`)
+	})
+
+	t.Run("#15 skipTSParamList allows strict-mode-reserved parameter names", func(t *testing.T) {
+		parseModuleTS(t, `
+			type F1 = (public: number) => void;
+			type F2 = (private?: string) => void;
+			type F3 = (protected: boolean = true) => void;
+			type F4 = (public, private, protected, readonly, override) => void;
+			declare function f(public: number, private?: string, protected?: boolean): void;
+			declare class C {
+				constructor(public readonly x: number, private y?: string, protected override z?: boolean);
+			}
+		`)
+		parseScriptTS(t, `
+			type F = (public: number, private: string, protected: boolean) => void;
+			declare class C {
+				constructor(public x: number);
+			}
+		`)
+	})
+
+	t.Run("#16 skipTSBindingPattern rejects trailing comma or elements after rest", func(t *testing.T) {
+		bad := []string{
+			`type F = ([...a,]: number[]) => void;`,
+			`type F = ([...a, b]: number[]) => void;`,
+			`type F = ({ ...a, }: Record<string, number>) => void;`,
+			`type F = ({ ...a, b }: Record<string, number>) => void;`,
+		}
+		for _, src := range bad {
+			_, err := ParseModuleTS("badrest.ts", src, Options{})
+			var se *Error
+			require.ErrorAs(t, err, &se, "expected SyntaxError for: %s", src)
+		}
+		parseModuleTS(t, `
+			type Ok1 = ([a, ...b]: number[]) => void;
+			type Ok2 = ({ a, ...b }: Record<string, number>) => void;
+			type Ok3 = ([a, b,]: [number, number]) => void;
+		`)
+	})
+
+	t.Run("#17 class modifiers before static block rejected and ambient class expression extends accepted", func(t *testing.T) {
+		bad := []string{
+			`class C { public static {} }`,
+			`class C { private static {} }`,
+			`class C { protected static {} }`,
+			`class C { readonly static {} }`,
+			`class C { override static {} }`,
+			`class C { declare static {} }`,
+			`class C { abstract static {} }`,
+		}
+		for _, src := range bad {
+			_, err := ParseModuleTS("badstatic.ts", src, Options{})
+			var se *Error
+			require.ErrorAs(t, err, &se, "expected SyntaxError for: %s", src)
+		}
+		parseModuleTS(t, `
+			class Ok1 {
+				static {}
+			}
+			class Ok2 {
+				public
+				static {}
+			}
+			declare class C1 extends Mixin(Base) {}
+			declare class C2<T> extends Mixin<string>(Base)<T> implements I1, I2 {}
+			declare abstract class C3 extends (Base as any) {}
+		`)
+	})
+
+	t.Run("#18 Options.Stop cancels long heritage, dotted-chain, and modifier loops", func(t *testing.T) {
+		sentinel := errors.New("stop-ts-loop")
+		makeOpts := func() Options {
+			calls := 0
+			return Options{
+				Stop: func() error {
+					calls++
+					if calls >= 2 {
+						return sentinel
+					}
+					return nil
+				},
+			}
+		}
+
+		cases := []struct {
+			name string
+			src  string
+		}{
+			{"heritage list", "interface I extends " + strings.Repeat("A, ", 4000) + "B {}"},
+			{"type ref dot chain", "type T = A" + strings.Repeat(".B", 4000) + ";"},
+			{"typeof dot chain", "type T = typeof A" + strings.Repeat(".B", 4000) + ";"},
+			{"import type dot chain", `type T = import("m")` + strings.Repeat(".B", 4000) + ";"},
+			{"declare namespace dot chain", "declare namespace A" + strings.Repeat(".B", 4000) + " {}"},
+			{"type params modifier loop", "type T<" + strings.Repeat("const ", 4000) + "U> = U;"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := ParseModuleTS("stop.ts", tc.src, makeOpts())
+				require.ErrorIs(t, err, sentinel)
+			})
+		}
+	})
+}

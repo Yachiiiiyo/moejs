@@ -69,10 +69,20 @@ func TestParseJSONString(t *testing.T) {
 }
 
 func TestParseJSONStringAllocBudget(t *testing.T) {
+	// Tight budget overrun must return Undefined() alongside ErrAllocLimit (never a partial value).
+	rtTiny := moejs.NewRuntime(moejs.Options{MaxAllocBytes: 1})
+	for _, input := range []string{`[1]`, `{"a":1}`} {
+		v, err := rtTiny.ParseJSONString(input)
+		require.ErrorIs(t, err, moejs.ErrAllocLimit, input)
+		assert.True(t, v.IsUndefined(), "ParseJSONString(%s) must return Undefined on ErrAllocLimit", input)
+		require.False(t, rtTiny.Realm().Interrupted(), input)
+	}
+
 	rt := moejs.NewRuntime(moejs.Options{MaxAllocBytes: 64 << 10})
 	bigUTF8 := `{"text":"` + strings.Repeat("中", 100_000) + `"}`
-	_, err := rt.ParseJSONString(bigUTF8)
+	vBig, err := rt.ParseJSONString(bigUTF8)
 	require.ErrorIs(t, err, moejs.ErrAllocLimit)
+	assert.True(t, vBig.IsUndefined())
 	require.False(t, rt.Realm().Interrupted())
 
 	// Subsequent small call succeeds cleanly.

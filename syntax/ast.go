@@ -741,7 +741,8 @@ type ExportNamed struct {
 // for named/anonymous declarations, or an Expr.
 type ExportDefault struct {
 	Span
-	Decl Node
+	Decl      Node
+	bareIdent bool // Decl was parsed as an unwrapped, unparenthesized identifier
 }
 
 // ExportAll is `export * [as x] from "..."`.

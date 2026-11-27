@@ -104,12 +104,19 @@ func calleeTable(fn *bytecode.Function) map[uint32]string {
 	return t
 }
 
-// parseSource parses the source text of a compiled module or script.
+// parseSource parses the source text of a compiled module or script,
+// falling back to TypeScript mode when standard JS parsing fails.
 func parseSource(name, src string) *syntax.Program {
 	if m, err := syntax.ParseModule(name, src, syntax.Options{}); err == nil {
 		return &m.Program
 	}
 	if s, err := syntax.ParseScript(name, src, syntax.Options{}); err == nil {
+		return &s.Program
+	}
+	if m, err := syntax.ParseModuleTS(name, src, syntax.Options{}); err == nil {
+		return &m.Program
+	}
+	if s, err := syntax.ParseScriptTS(name, src, syntax.Options{}); err == nil {
 		return &s.Program
 	}
 	return nil

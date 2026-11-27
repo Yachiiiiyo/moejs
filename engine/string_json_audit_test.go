@@ -96,14 +96,16 @@ func TestRopeStreamingLiveHeapAndAllocLinearity(t *testing.T) {
 	assert.Same(t, upIn.flat.Load(), upOut)
 
 	trimIn := makeASCIIRope(strings.Repeat("x", 40), strings.Repeat("y", 40))
-	trimOut := trimString(trimIn, true, true)
+	trimOut, err := trimString(r, trimIn, true, true)
+	require.NoError(t, err)
 	assert.Equal(t, strASCII, trimOut.kind)
 	assert.Same(t, trimIn.flat.Load(), trimOut)
 
 	trimUTF16In, err := r.Concat(FromGoString(strings.Repeat("中", 40)), FromGoString(strings.Repeat("文", 40)))
 	require.NoError(t, err)
 	require.Equal(t, strRope, trimUTF16In.kind)
-	trimUTF16Out := trimString(trimUTF16In, true, true)
+	trimUTF16Out, err := trimString(r, trimUTF16In, true, true)
+	require.NoError(t, err)
 	assert.Equal(t, strUTF16, trimUTF16Out.kind)
 	assert.Same(t, trimUTF16In.flat.Load(), trimUTF16Out)
 

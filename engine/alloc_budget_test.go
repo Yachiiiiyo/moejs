@@ -52,6 +52,11 @@ func TestAllocBudgetInterruptKeepsFirst(t *testing.T) {
 	require.ErrorIs(t, err, ErrAllocLimit)
 	require.ErrorAs(t, err, &lim)
 	require.Equal(t, int64(5000), lim.Requested)
+	// A host interrupt published after the alloc overrun must survive takeOverrun.
+	require.True(t, r.Interrupted())
+	require.ErrorAs(t, r.CheckInterrupt(), &ie)
+	require.Equal(t, "timeout", ie.Value)
+	r.ClearInterrupt()
 
 	r.SetAllocBudget(1000)
 	err = r.charge(5000)

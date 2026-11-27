@@ -166,9 +166,9 @@ func (js *jsonStringifier) quoteASCII(str string) error {
 func (js *jsonStringifier) quoteUTF16(u []uint16) error {
 	sb := &js.sb
 	run := 0
-	for i := 0; i < len(u); i++ {
-		if i&4095 == 0 {
-			if i > 0 {
+	for i, steps := 0, int64(0); i < len(u); i, steps = i+1, steps+1 {
+		if steps&4095 == 0 {
+			if steps > 0 {
 				if err := sb.checkLength(js.r); err != nil {
 					return err
 				}
@@ -228,10 +228,10 @@ func (js *jsonStringifier) quoteUTF8(u []uint16) error {
 		grow = int(rem)
 	}
 	b := slices.Grow(sb.b, grow)
-	for i := 0; i < len(u); i++ {
-		if i&4095 == 0 {
+	for i, steps := 0, int64(0); i < len(u); i, steps = i+1, steps+1 {
+		if steps&4095 == 0 {
 			sb.b = b
-			if i > 0 {
+			if steps > 0 {
 				if err := sb.checkLength(js.r); err != nil {
 					return err
 				}

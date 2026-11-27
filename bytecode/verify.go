@@ -26,12 +26,23 @@ func (e *VerifyError) Error() string {
 
 const (
 	// maxPackedDepth is the maximum PushEnv nesting depth that fits in the
-	// signed high byte of a packed frame PC (pc | envDepth<<24) without
-	// sign-extension on 32-bit platforms or overflow on 64-bit platforms.
-	maxPackedDepth = 127
+	// unsigned high byte of a packed frame PC (pc | envDepth<<24), matching
+	// compiler's genMaxDepth = 255 and engine's unsigned unpack.
+	maxPackedDepth = 255
 	// maxPackedPC is the exclusive upper bound on a resume PC packed into the
 	// low 24 bits of frameInfo.pc (genDepthShift = 24).
 	maxPackedPC = 1 << 24
+
+	// Mirror syntax.ScopeKind, syntax.BindKind, and syntax.FuncKind enum
+	// values stored untyped in EvalLevel and EvalScope (package bytecode
+	// does not import syntax).
+	scopeWith       uint8 = 7  // syntax.ScopeWith
+	maxScopeKind    uint8 = 7  // syntax.ScopeWith
+	bindImport      uint8 = 8  // syntax.BindImport
+	maxBindKind     uint8 = 12 // syntax.BindArgs
+	funcMethod      uint8 = 2  // syntax.FuncMethod
+	funcClassStatic uint8 = 7  // syntax.FuncClassStatic
+	maxFuncKind     uint8 = 7  // syntax.FuncClassStatic
 )
 
 // Verify checks the structural, operand, inline-cache, control-flow, closure
@@ -221,8 +232,40 @@ func isASCIIBytes(s string) bool {
 	return true
 }
 
+// opCanThrow reports whether op can enter findHandlerChecked in
+// engine/interp_run.go. Ops that never produce a catchable error (including
+// jumps whose back-edge check returns *InterruptedError directly, returns,
+// pure register/env ops, and Yield which only suspends via *genFrame) return
+// false. Defaults to true so any future opcode is checked conservatively.
+func opCanThrow(op Op) bool {
+	switch op {
+	case LoadConst, LoadInt, LoadUndef, LoadNull, LoadTrue, LoadFalse, LoadHole,
+		LoadThis, LoadCallee, Move, UndefRange,
+		GetEnv, SetEnv, GetEnvW, SetEnvW, PushEnv, PopEnv, CopyEnv,
+		NewObject, NewArray, SetProto, ArrayPush, Closure, GetTemplate,
+		Not, Typeof, TypeofIs, StrictEq, StrictNe,
+		Jmp, JmpT, JmpF, JmpNullish, JmpNotNullish, JmpNotUndef,
+		Ret, RetUndef, ForInNext,
+		LoadNewTarget, LoadHome, SetHome, GetProtoOf, NewPrivateName, SetPrivateMethod,
+		GenFunc, Yield, AsyncFunc, AsyncStart, AsyncThrow,
+		CoerceThis, MapArguments:
+		return false
+	default:
+		return true
+	}
+}
+
 func verifyEvalScope(f *Function, pc int, op Op, idx int, sc *EvalScope) error {
+	if sc.FuncKind > maxFuncKind {
+		return &VerifyError{
+			Func:    f.Name,
+			PC:      pc,
+			Op:      op,
+			Message: fmt.Sprintf("Extra.Evals[%d] invalid FuncKind %d", idx, sc.FuncKind),
+		}
+	}
 	var seen map[*EvalLevel]struct{}
+	var thisLvl *EvalLevel
 	depth := 0
 	for l := sc.Env; l != nil; l = l.Outer {
 		if seen == nil {
@@ -237,6 +280,14 @@ func verifyEvalScope(f *Function, pc int, op Op, idx int, sc *EvalScope) error {
 			}
 		}
 		seen[l] = struct{}{}
+		if l.Kind > maxScopeKind {
+			return &VerifyError{
+				Func:    f.Name,
+				PC:      pc,
+				Op:      op,
+				Message: fmt.Sprintf("Extra.Evals[%d] level %d invalid ScopeKind %d", idx, depth, l.Kind),
+			}
+		}
 		if len(l.Kinds) != len(l.Names) {
 			return &VerifyError{
 				Func:    f.Name,
@@ -252,6 +303,27 @@ func verifyEvalScope(f *Function, pc int, op Op, idx int, sc *EvalScope) error {
 				Op:      op,
 				Message: fmt.Sprintf("Extra.Evals[%d] level %d TDZ length %d != Names length %d", idx, depth, len(l.TDZ), len(l.Names)),
 			}
+		}
+		for s, k := range l.Kinds {
+			if k > maxBindKind {
+				return &VerifyError{
+					Func:    f.Name,
+					PC:      pc,
+					Op:      op,
+					Message: fmt.Sprintf("Extra.Evals[%d] level %d slot %d invalid BindKind %d", idx, depth, s, k),
+				}
+			}
+		}
+		if l.Kind == scopeWith && (len(l.Names) < 1 || l.Names[0] != "%with") {
+			return &VerifyError{
+				Func:    f.Name,
+				PC:      pc,
+				Op:      op,
+				Message: fmt.Sprintf("Extra.Evals[%d] level %d ScopeWith missing %%with binding at slot 0", idx, depth),
+			}
+		}
+		if depth == sc.This {
+			thisLvl = l
 		}
 		depth++
 	}
@@ -277,6 +349,58 @@ func verifyEvalScope(f *Function, pc int, op Op, idx int, sc *EvalScope) error {
 			PC:      pc,
 			Op:      op,
 			Message: fmt.Sprintf("Extra.Evals[%d] Fields %d out of range [-1, %d)", idx, sc.Fields, depth),
+		}
+	}
+	if thisLvl != nil {
+		hasNewTarget := false
+		hasHome := false
+		hasThis := false
+		hasCallee := false
+		for _, name := range thisLvl.Names {
+			switch name {
+			case "%newtarget":
+				hasNewTarget = true
+			case "%home":
+				hasHome = true
+			case "%this":
+				hasThis = true
+			case "%callee":
+				hasCallee = true
+			}
+		}
+		if !hasNewTarget {
+			return &VerifyError{
+				Func:    f.Name,
+				PC:      pc,
+				Op:      op,
+				Message: fmt.Sprintf("Extra.Evals[%d] This level %d missing %%newtarget binding", idx, sc.This),
+			}
+		}
+		if sc.FuncKind >= funcMethod && sc.FuncKind <= funcClassStatic && !hasHome {
+			return &VerifyError{
+				Func:    f.Name,
+				PC:      pc,
+				Op:      op,
+				Message: fmt.Sprintf("Extra.Evals[%d] This level %d missing %%home binding for FuncKind %d", idx, sc.This, sc.FuncKind),
+			}
+		}
+		if sc.Derived {
+			if !hasThis {
+				return &VerifyError{
+					Func:    f.Name,
+					PC:      pc,
+					Op:      op,
+					Message: fmt.Sprintf("Extra.Evals[%d] This level %d missing %%this binding for derived constructor", idx, sc.This),
+				}
+			}
+			if !hasCallee {
+				return &VerifyError{
+					Func:    f.Name,
+					PC:      pc,
+					Op:      op,
+					Message: fmt.Sprintf("Extra.Evals[%d] This level %d missing %%callee binding for derived constructor", idx, sc.This),
+				}
+			}
 		}
 	}
 	return nil
@@ -500,9 +624,19 @@ func verifyFunc(f *Function, outerChain []envLevel, outerKnown, isRoot bool) ([]
 			ArrayHole, RequireObjectCoercible, Ret, Throw,
 			CtorEntry, LoadNewTarget, LoadHome, CheckSuper,
 			GenFunc, GenStart, AsyncFunc, AsyncStart, AsyncGenStart,
-			ImportMeta, MapArguments:
+			ImportMeta:
 			if err := checkReg(pc, op, "A", a); err != nil {
 				return nil, err
+			}
+		case MapArguments:
+			if err := checkReg(pc, op, "A", a); err != nil {
+				return nil, err
+			}
+			if f.Kind == KindModule || f.Kind == KindScript {
+				return nil, verrf(pc, op, "MapArguments is not allowed in %s function", f.Kind)
+			}
+			if !f.HasArguments {
+				return nil, verr(pc, op, "MapArguments requires HasArguments=true")
 			}
 		case Move, SetProto, CopyDataProps, ArrayPush, AppendSpread,
 			Inc, Dec, Neg, Plus, Not, BitNot, ToNumeric, ToStr, Typeof,
@@ -1340,30 +1474,33 @@ func verifyFlow(f *Function, instCount, pushEnvCount int, baseTop []envLevel, ou
 			}
 		}
 
-		// Relax any exception handlers covering this reachable PC.
-		for hi, h := range f.Handlers {
-			if uint32(pc) >= h.Start && uint32(pc) < h.End {
-				sd := int(h.StackDepth)
-				if st.minDepth < sd {
-					return nil, &VerifyError{
-						Func:    f.Name,
-						PC:      pc,
-						Op:      op,
-						Message: fmt.Sprintf("handler[%d] StackDepth %d exceeds active env depth %d", hi, sd, st.minDepth),
+		// Relax any exception handlers covering this reachable PC if the op
+		// can enter findHandlerChecked.
+		if opCanThrow(op) {
+			for hi, h := range f.Handlers {
+				if uint32(pc) >= h.Start && uint32(pc) < h.End {
+					sd := int(h.StackDepth)
+					if st.minDepth < sd {
+						return nil, &VerifyError{
+							Func:    f.Name,
+							PC:      pc,
+							Op:      op,
+							Message: fmt.Sprintf("handler[%d] StackDepth %d exceeds active env depth %d", hi, sd, st.minDepth),
+						}
 					}
-				}
-				hBot := st.botStack[:sd]
-				var hTop []envLevel
-				if sd == 0 {
-					hTop = baseTop
-				} else {
-					hTop = make([]envLevel, sd+len(baseTop))
-					for k := range sd {
-						hTop[k] = hBot[sd-1-k]
+					hBot := st.botStack[:sd]
+					var hTop []envLevel
+					if sd == 0 {
+						hTop = baseTop
+					} else {
+						hTop = make([]envLevel, sd+len(baseTop))
+						for k := range sd {
+							hTop[k] = hBot[sd-1-k]
+						}
+						copy(hTop[sd:], baseTop)
 					}
-					copy(hTop[sd:], baseTop)
+					relax(int(h.Handler), sd, sd, hTop, hBot)
 				}
-				relax(int(h.Handler), sd, sd, hTop, hBot)
 			}
 		}
 
@@ -1391,24 +1528,46 @@ func verifyFlow(f *Function, instCount, pushEnvCount int, baseTop []envLevel, ou
 		}
 
 		// Check EvalScope.Env against active env chain on reachable CallEval.
-		if op == CallEval && outerKnown {
+		if op == CallEval {
 			sc := f.Extra.Evals[code[pc+1]]
 			lvlIdx := 0
 			for l := sc.Env; l != nil; l = l.Outer {
 				if lvlIdx >= len(st.topChain) {
+					if outerKnown {
+						return nil, &VerifyError{
+							Func:    f.Name,
+							PC:      pc,
+							Op:      op,
+							Message: fmt.Sprintf("EvalScope.Env depth exceeds active env chain length %d", len(st.topChain)),
+						}
+					}
+					break
+				}
+				lvl := st.topChain[lvlIdx]
+				if len(l.Names) > lvl.slots {
 					return nil, &VerifyError{
 						Func:    f.Name,
 						PC:      pc,
 						Op:      op,
-						Message: fmt.Sprintf("EvalScope.Env depth exceeds active env chain length %d", len(st.topChain)),
+						Message: fmt.Sprintf("EvalScope.Env level %d has %d slots, exceeding active env slots %d", lvlIdx, len(l.Names), lvl.slots),
 					}
 				}
-				if len(l.Names) > st.topChain[lvlIdx].slots {
-					return nil, &VerifyError{
-						Func:    f.Name,
-						PC:      pc,
-						Op:      op,
-						Message: fmt.Sprintf("EvalScope.Env level %d has %d slots, exceeding active env slots %d", lvlIdx, len(l.Names), st.topChain[lvlIdx].slots),
+				for s, k := range l.Kinds {
+					if k == bindImport && !lvl.importSlots[s] {
+						return nil, &VerifyError{
+							Func:    f.Name,
+							PC:      pc,
+							Op:      op,
+							Message: fmt.Sprintf("EvalScope.Env level %d slot %d marked BindImport is not a non-namespace module import", lvlIdx, s),
+						}
+					}
+					if lvl.mayBeImport[s] && l.Names[s] != "" && k != bindImport {
+						return nil, &VerifyError{
+							Func:    f.Name,
+							PC:      pc,
+							Op:      op,
+							Message: fmt.Sprintf("EvalScope.Env level %d slot %d aliases module import slot with non-import BindKind %d", lvlIdx, s, k),
+						}
 					}
 				}
 				lvlIdx++
@@ -1417,6 +1576,15 @@ func verifyFlow(f *Function, instCount, pushEnvCount int, baseTop []envLevel, ou
 
 		// Check closure env opcodes against active env chain.
 		switch op {
+		case MapArguments:
+			if st.maxDepth != 0 {
+				return nil, &VerifyError{
+					Func:    f.Name,
+					PC:      pc,
+					Op:      op,
+					Message: fmt.Sprintf("MapArguments requires envDepth 0, got max depth %d", st.maxDepth),
+				}
+			}
 		case GetEnv, GetEnvChk, SetEnv, GetImport, GetEnvW, GetEnvChkW, SetEnvW, GetImportW:
 			depth := int(DecodeB(w))
 			var slot uint64

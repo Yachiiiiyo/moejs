@@ -1041,7 +1041,7 @@ func TestAuditB_NoAliasingOfPublishedStrings(t *testing.T) {
 	r := NewRealm()
 	lower, _ := stringToLower(r, s)
 	upper, _ := stringToUpper(r, s)
-	trimmed := trimString(s, true, true)
+	trimmed, _ := trimString(r, s, true, true)
 	sub := s.Substring(1, 6)
 	sv := StringValue(s)
 	for _, call := range []func() (Value, error){
@@ -1075,7 +1075,7 @@ func TestAuditB_NoAliasingOfPublishedStrings(t *testing.T) {
 	upperU := append([]uint16(nil), upper.UTF16()...)
 	_, _ = stringToUpper(r, lower)
 	_, _ = stringToLower(r, upper)
-	_ = trimString(trimmed, true, true)
+	_, _ = trimString(r, trimmed, true, true)
 	_ = sub.Substring(0, 2)
 	assert.Equal(t, lowerU, lower.UTF16())
 	assert.Equal(t, upperU, upper.UTF16())

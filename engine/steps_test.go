@@ -125,14 +125,18 @@ func TestStepsPrecedence(t *testing.T) {
 	require.Equal(t, "external", ie.Value)
 	r.ClearInterrupt()
 
-	// 2. Step overrun first, then external interrupt -> step overrun wins at outermost.
+	// 2. Step overrun first, then external interrupt -> step overrun wins at outermost,
+	// while the later host interrupt is preserved via ClearInterruptSeq.
 	r.SetStepBudget(10)
 	err = r.ChargeSteps(20)
 	require.ErrorIs(t, err, ErrStepLimit)
 	r.Interrupt("late-external")
 	outErr = r.FinishOutermost(r.CheckInterrupt())
 	require.ErrorIs(t, outErr, ErrStepLimit)
-	require.False(t, r.Interrupted())
+	require.True(t, r.Interrupted())
+	require.ErrorAs(t, r.CheckInterrupt(), &ie)
+	require.Equal(t, "late-external", ie.Value)
+	r.ClearInterrupt()
 	require.Equal(t, int64(1), r.Stats().StepLimitHits)
 
 	// 3. Alloc overrun first, then step charge -> alloc overrun preserved.

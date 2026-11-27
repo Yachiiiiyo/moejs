@@ -55,6 +55,18 @@ func TestDescribeCallee(t *testing.T) {
 	script, err := CompileScript(s)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"await.m"}, calleeNames(script), "a script that is not a module")
+
+	tsModAST, err := syntax.ParseModuleTS("m.ts", "const obj: { foo?: () => void } = {};\nexport function run(): void { obj.foo(); }\n", syntax.Options{})
+	require.NoError(t, err)
+	tsMod, err := CompileModule(tsModAST)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"obj.foo"}, calleeNames(child(t, tsMod, "run")), "TypeScript module callee description")
+
+	tsScriptAST, err := syntax.ParseScriptTS("s.ts", "var await: any = {};\nawait.foo();\n", syntax.Options{})
+	require.NoError(t, err)
+	tsScript, err := CompileScript(tsScriptAST)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"await.foo"}, calleeNames(tsScript), "TypeScript script callee description")
 }
 
 // TestDescribeCalleeClass covers the code whose source is its class's: the

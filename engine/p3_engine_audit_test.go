@@ -2,8 +2,11 @@ package engine
 
 import (
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/Yachiiiiyo/moejs/bytecode"
@@ -695,5 +698,358 @@ func TestP3P2_HostArrayAssignTypedNilExceptionAndModuleGraphCodes(t *testing.T) 
 		_, _, err = r.EvaluateGraph(g)
 		require.ErrorIs(t, err, ErrStepLimit)
 		assert.False(t, r.Interrupted())
+	})
+}
+
+// TestP3R2_ArrayFlatDAGMaxStepsAndInterrupt covers R2 #2 (P0):
+// Array.prototype.flat on shared binary array DAGs must charge cumulative work
+// across recursive calls and respect both MaxSteps and Interrupt.
+func TestP3R2_ArrayFlatDAGMaxStepsAndInterrupt(t *testing.T) {
+	t.Run("MaxSteps", func(t *testing.T) {
+		r := NewRealmWith(RealmOptions{MaxSteps: 100})
+		start := time.Now()
+		_, err := r.RunScript(compileTestScript(t, `
+			let a = [];
+			for (let i = 0; i < 30; i++) a = [a, a];
+			a.flat(30);
+		`))
+		require.ErrorIs(t, err, ErrStepLimit)
+		assert.False(t, r.Interrupted())
+		assert.Less(t, time.Since(start), 2*time.Second)
+	})
+
+	t.Run("Interrupt", func(t *testing.T) {
+		r := NewRealm()
+		_, err := r.RunScript(compileTestScript(t, `
+			var dag = [];
+			for (let i = 0; i < 30; i++) dag = [dag, dag];
+		`))
+		require.NoError(t, err)
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			time.Sleep(10 * time.Millisecond)
+			r.Interrupt("stop-flat")
+		}()
+		start := time.Now()
+		_, err = r.RunScript(compileTestScript(t, `dag.flat(30)`))
+		<-done
+		var ie *InterruptedError
+		require.ErrorAs(t, err, &ie)
+		assert.Equal(t, "stop-flat", ie.Value)
+		assert.Less(t, time.Since(start), 2*time.Second)
+	})
+
+	t.Run("Correctness", func(t *testing.T) {
+		r := NewRealm()
+		v, err := r.RunScript(compileTestScript(t, `
+			let a = [1];
+			for (let i = 0; i < 4; i++) a = [a, a];
+			a.flat(4).length;
+		`))
+		require.NoError(t, err)
+		assert.Equal(t, float64(16), v.AsNumber())
+	})
+}
+
+// TestP3R2_SurrogatePairParityStepsInterruptAndBounds covers R2 #3 (P1):
+// both odd- and even-aligned surrogate-pair strings must trigger periodic
+// step, interrupt, length, and output-bound checks in quoteUTF16, quoteUTF8,
+// stringToLower, and stringToUpper.
+func TestP3R2_SurrogatePairParityStepsInterruptAndBounds(t *testing.T) {
+	oddEmoji := FromGoString("a" + strings.Repeat("😀", 60_000))
+	evenEmoji := FromGoString(strings.Repeat("😀", 60_000))
+	cases := []struct {
+		name string
+		s    *String
+	}{
+		{"odd-aligned", oddEmoji},
+		{"even-aligned", evenEmoji},
+	}
+
+	for _, tc := range cases {
+		t.Run("JSON.stringify/"+tc.name+"/MaxSteps", func(t *testing.T) {
+			r := NewRealm()
+			require.NoError(t, r.Global.SetProp(r, r.KeyFromGoString("s"), StringValue(tc.s)))
+			r.SetStepBudget(5)
+			_, err := r.RunScript(compileTestScript(t, `JSON.stringify(s)`))
+			require.ErrorIs(t, err, ErrStepLimit)
+			assert.False(t, r.Interrupted())
+		})
+
+		t.Run("AppendJSON/"+tc.name+"/MaxSteps", func(t *testing.T) {
+			r := NewRealm()
+			r.SetStepBudget(5)
+			_, ok, err := r.AppendJSON(nil, StringValue(tc.s))
+			err = r.FinishOutermost(err)
+			assert.False(t, ok)
+			require.ErrorIs(t, err, ErrStepLimit)
+			assert.False(t, r.Interrupted())
+		})
+
+		t.Run("AppendJSON/"+tc.name+"/MaxResultBytes", func(t *testing.T) {
+			// len(u) is ~120,000 (< 150,000 so checkQuoteBound passes), while
+			// UTF-8 expansion is ~240,000 bytes (> 150,000), forcing mid-loop boundOutput.
+			r := NewRealm()
+			r.resultMax = 150_000
+			_, ok, err := r.AppendJSON(nil, StringValue(tc.s))
+			assert.False(t, ok)
+			require.ErrorIs(t, err, ErrResultTooLarge)
+		})
+
+		t.Run("AppendJSON/"+tc.name+"/MaxAllocBytes", func(t *testing.T) {
+			r := NewRealm()
+			r.SetAllocBudget(150_000)
+			_, ok, err := r.AppendJSON(nil, StringValue(tc.s))
+			err = r.FinishOutermost(err)
+			assert.False(t, ok)
+			require.ErrorIs(t, err, ErrAllocLimit)
+			assert.False(t, r.Interrupted())
+		})
+
+		t.Run("toLowerCase/"+tc.name+"/MaxSteps", func(t *testing.T) {
+			r := NewRealm()
+			require.NoError(t, r.Global.SetProp(r, r.KeyFromGoString("s"), StringValue(tc.s)))
+			r.SetStepBudget(5)
+			_, err := r.RunScript(compileTestScript(t, `s.toLowerCase()`))
+			require.ErrorIs(t, err, ErrStepLimit)
+			assert.False(t, r.Interrupted())
+		})
+
+		t.Run("toUpperCase/"+tc.name+"/MaxSteps", func(t *testing.T) {
+			r := NewRealm()
+			require.NoError(t, r.Global.SetProp(r, r.KeyFromGoString("s"), StringValue(tc.s)))
+			r.SetStepBudget(5)
+			_, err := r.RunScript(compileTestScript(t, `s.toUpperCase()`))
+			require.ErrorIs(t, err, ErrStepLimit)
+			assert.False(t, r.Interrupted())
+		})
+
+		t.Run("Interrupt/"+tc.name, func(t *testing.T) {
+			r := NewRealm()
+			r.Interrupt("stop-surrogate")
+			_, ok, err := r.AppendJSON(nil, StringValue(tc.s))
+			assert.False(t, ok)
+			var ie *InterruptedError
+			require.ErrorAs(t, err, &ie)
+			assert.Equal(t, "stop-surrogate", ie.Value)
+
+			_, err = stringToLower(r, tc.s)
+			require.ErrorAs(t, err, &ie)
+			assert.Equal(t, "stop-surrogate", ie.Value)
+
+			_, err = stringToUpper(r, tc.s)
+			require.ErrorAs(t, err, &ie)
+			assert.Equal(t, "stop-surrogate", ie.Value)
+		})
+	}
+}
+
+// TestP3R2_TakeOverrunPreservesConcurrentHostInterrupt covers R2 #4 (P1):
+// takeOverrun must call ClearInterruptSeq(seq) so a concurrent host Interrupt
+// published after a step or alloc budget overrun is never wiped.
+func TestP3R2_TakeOverrunPreservesConcurrentHostInterrupt(t *testing.T) {
+	t.Run("StepOverrun", func(t *testing.T) {
+		r := NewRealm()
+		r.SetStepBudget(5)
+		require.ErrorIs(t, r.ChargeSteps(10), ErrStepLimit)
+		require.True(t, r.Interrupted())
+
+		// Host publishes a newer interrupt before FinishOutermost/takeOverrun runs.
+		r.Interrupt("host-after-step")
+		err := r.FinishOutermost(nil)
+		require.ErrorIs(t, err, ErrStepLimit)
+		require.True(t, r.Interrupted(), "newer host interrupt must survive takeOverrun")
+		var ie *InterruptedError
+		require.ErrorAs(t, r.CheckInterrupt(), &ie)
+		assert.Equal(t, "host-after-step", ie.Value)
+		r.ClearInterrupt()
+	})
+
+	t.Run("AllocOverrun", func(t *testing.T) {
+		r := NewRealm()
+		r.SetAllocBudget(10)
+		require.ErrorIs(t, r.ChargeAlloc(100), ErrAllocLimit)
+		require.True(t, r.Interrupted())
+
+		r.Interrupt("host-after-alloc")
+		err := r.FinishOutermost(nil)
+		require.ErrorIs(t, err, ErrAllocLimit)
+		require.True(t, r.Interrupted(), "newer host interrupt must survive takeOverrun")
+		var ie *InterruptedError
+		require.ErrorAs(t, r.CheckInterrupt(), &ie)
+		assert.Equal(t, "host-after-alloc", ie.Value)
+		r.ClearInterrupt()
+	})
+
+	t.Run("OwnOverrunClearedWhenNoNewerHostInterrupt", func(t *testing.T) {
+		r := NewRealm()
+		r.SetStepBudget(5)
+		require.ErrorIs(t, r.ChargeSteps(10), ErrStepLimit)
+		require.ErrorIs(t, r.FinishOutermost(nil), ErrStepLimit)
+		assert.False(t, r.Interrupted())
+
+		r.SetAllocBudget(10)
+		require.ErrorIs(t, r.ChargeAlloc(100), ErrAllocLimit)
+		require.ErrorIs(t, r.FinishOutermost(nil), ErrAllocLimit)
+		assert.False(t, r.Interrupted())
+	})
+
+	t.Run("EndOutermostViaRunScript", func(t *testing.T) {
+		r := NewRealm()
+		trigger := r.NewNativeFunction(FromGoString("trigger"), 0, func(r *Realm, _ Value, _ []Value) (Value, error) {
+			err := r.ChargeSteps(10)
+			r.Interrupt("host-during-call")
+			return Undefined(), err
+		})
+		require.NoError(t, r.Global.SetProp(r, r.KeyFromGoString("trigger"), ObjectValue(trigger)))
+		r.SetStepBudget(5)
+		_, err := r.RunScript(compileTestScript(t, `trigger()`))
+		require.ErrorIs(t, err, ErrStepLimit)
+		require.True(t, r.Interrupted(), "host interrupt published after overrun must survive endOutermost")
+		var ie *InterruptedError
+		require.ErrorAs(t, r.CheckInterrupt(), &ie)
+		assert.Equal(t, "host-during-call", ie.Value)
+	})
+}
+
+// TestP3R2_StringBulkWorkAndASCIICaseAlloc covers R2 #12 (P2):
+// ASCII toLowerCase/toUpperCase must charge allocation budget and bulk work,
+// and trim/splitByString/stringReplace/indexOf/lastIndexOf/includes/startsWith/endsWith
+// must charge bulk work on large scans.
+func TestP3R2_StringBulkWorkAndASCIICaseAlloc(t *testing.T) {
+	t.Run("ASCIICaseAllocBudget", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			in   string
+			expr string
+		}{
+			{"toLowerCase", strings.Repeat("A", 100_000), `s.toLowerCase()`},
+			{"toUpperCase", strings.Repeat("a", 100_000), `s.toUpperCase()`},
+			{"toLowerCase-utf16", strings.Repeat("中", 50_000), `s.toLowerCase()`},
+			{"toUpperCase-utf16", strings.Repeat("中", 50_000), `s.toUpperCase()`},
+			{"replace-alloc", strings.Repeat("a", 100_000), `s.replace("a", "b")`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				r := NewRealm()
+				require.NoError(t, r.Global.SetProp(r, r.KeyFromGoString("s"), StringValue(FromGoString(tc.in))))
+				r.SetAllocBudget(20_000)
+				_, err := r.RunScript(compileTestScript(t, tc.expr))
+				require.ErrorIs(t, err, ErrAllocLimit)
+				assert.False(t, r.Interrupted())
+			})
+		}
+	})
+
+	t.Run("BulkScansMaxSteps", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			in   string
+			expr string
+		}{
+			{"toLowerCase-unchanged", strings.Repeat("a", 100_000), `s.toLowerCase()`},
+			{"toLowerCase-changed", strings.Repeat("A", 100_000), `s.toLowerCase()`},
+			{"toUpperCase-unchanged", strings.Repeat("A", 100_000), `s.toUpperCase()`},
+			{"toUpperCase-changed", strings.Repeat("a", 100_000), `s.toUpperCase()`},
+			{"trim-ascii", strings.Repeat(" ", 100_000), `s.trim()`},
+			{"trimStart-ascii", strings.Repeat(" ", 100_000) + "x", `s.trimStart()`},
+			{"trimEnd-ascii", "x" + strings.Repeat(" ", 100_000), `s.trimEnd()`},
+			{"trim-utf16", strings.Repeat("\u2000", 100_000), `s.trim()`},
+			{"split-ascii-nomatch", strings.Repeat("a", 100_000), `s.split("z")`},
+			{"split-utf16-nomatch", strings.Repeat("中", 100_000), `s.split("z")`},
+			{"replace-nomatch", strings.Repeat("a", 100_000), `s.replace("z", "x")`},
+			{"replaceAll-nomatch", strings.Repeat("a", 100_000), `s.replaceAll("z", "x")`},
+			{"indexOf-nomatch", strings.Repeat("a", 100_000), `s.indexOf("z")`},
+			{"lastIndexOf-nomatch", strings.Repeat("a", 100_000), `s.lastIndexOf("z")`},
+			{"includes-nomatch", strings.Repeat("a", 100_000), `s.includes("z")`},
+			{"startsWith-long", strings.Repeat("a", 100_000), `s.startsWith(s)`},
+			{"endsWith-long", strings.Repeat("a", 100_000), `s.endsWith(s)`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				r := NewRealm()
+				require.NoError(t, r.Global.SetProp(r, r.KeyFromGoString("s"), StringValue(FromGoString(tc.in))))
+				r.SetStepBudget(5)
+				_, err := r.RunScript(compileTestScript(t, tc.expr))
+				require.ErrorIs(t, err, ErrStepLimit)
+				assert.False(t, r.Interrupted())
+			})
+		}
+	})
+
+	t.Run("IndexOfLinearLoopNotQuadratic", func(t *testing.T) {
+		r := NewRealm()
+		require.NoError(t, r.Global.SetProp(r, r.KeyFromGoString("s"), StringValue(FromGoString(strings.Repeat("a,", 5000)))))
+		r.SetStepBudget(15_000)
+		v, err := r.RunScript(compileTestScript(t, `
+			let p = 0, c = 0;
+			while ((p = s.indexOf(",", p)) !== -1) { c++; p++; }
+			c;
+		`))
+		require.NoError(t, err)
+		assert.Equal(t, float64(5000), v.AsNumber())
+	})
+}
+
+// TestP3R2_UnsignedPackedEnvDepth130Plus covers R2 #13 (P2, engine half):
+// envDepth in fr.pc must unpack unsigned so depths 128..255 around yield/await
+// work cleanly and unwind try/catch handlers to the right outer environment.
+func TestP3R2_UnsignedPackedEnvDepth130Plus(t *testing.T) {
+	buildNested := func(depth int, head, body, tail string) string {
+		var b strings.Builder
+		b.WriteString(head)
+		for i := range depth {
+			fmt.Fprintf(&b, "{ let v%d = %d; const f%d = () => v%d; ", i, i, i, i)
+		}
+		b.WriteString(body)
+		for i := depth - 1; i >= 0; i-- {
+			fmt.Fprintf(&b, " f%d(); }", i)
+		}
+		b.WriteString(tail)
+		return b.String()
+	}
+
+	const depth = 135
+
+	t.Run("GeneratorYieldAndUnwind", func(t *testing.T) {
+		src := buildNested(
+			depth,
+			`function* g() { let outer = 700; const getOuter = () => outer; try { `,
+			`let sent = yield v134; throw v0 + v134 + sent;`,
+			` } catch (e) { return getOuter() + e; } }
+			const it = g();
+			const r1 = it.next();
+			const r2 = it.next(1000);
+			r1.value + "," + r2.value + "," + r2.done;`,
+		)
+		r := NewRealm()
+		v, err := r.RunScript(compileTestScript(t, src))
+		require.NoError(t, err)
+		// r1.value = 134, e = 0 + 134 + 1000 = 1134, return = 700 + 1134 = 1834
+		assert.Equal(t, "134,1834,true", v.AsString().GoString())
+	})
+
+	t.Run("AsyncAwaitAndUnwind", func(t *testing.T) {
+		src := buildNested(
+			depth,
+			`var out = 0; async function f() { let outer = 700; const getOuter = () => outer; try { `,
+			`let res = await Promise.resolve(1000); throw v0 + v134 + res;`,
+			` } catch (e) { return getOuter() + e; } }
+			f().then(v => { out = v; });`,
+		)
+		r := NewRealm()
+		_, err := r.RunScript(compileTestScript(t, src))
+		require.NoError(t, err)
+		got, err := r.Global.GetProp(r, r.KeyFromGoString("out"))
+		require.NoError(t, err)
+		assert.Equal(t, float64(1834), got.AsNumber())
+	})
+
+	t.Run("PackedDepth255Bit31", func(t *testing.T) {
+		g := &genFrame{pc: 0x001234}
+		g.suspend(nil, 255)
+		assert.Equal(t, uint32(0xFF001234), g.pc)
+		assert.Equal(t, 255, int(g.pc>>genDepthShift))
+		assert.Equal(t, 0x001234, int(g.pc&(1<<genDepthShift-1)))
 	})
 }

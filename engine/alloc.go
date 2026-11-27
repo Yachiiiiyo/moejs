@@ -224,14 +224,16 @@ func (r *Realm) takeOverrun(err error) error {
 	}
 	if lim := l.allocOverrun; lim != nil {
 		l.allocOverrun = nil
+		seq := l.overrunSeq
 		l.overrunSeq = 0
-		r.ClearInterrupt()
+		r.ClearInterruptSeq(seq)
 		return &InterruptedError{Value: lim}
 	}
 	if lim := l.stepOverrun; lim != nil {
 		l.stepOverrun = nil
+		seq := l.overrunSeq
 		l.overrunSeq = 0
-		r.ClearInterrupt()
+		r.ClearInterruptSeq(seq)
 		return &InterruptedError{Value: lim}
 	}
 	return err

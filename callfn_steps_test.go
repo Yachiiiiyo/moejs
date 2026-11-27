@@ -552,7 +552,8 @@ func TestMaxStepsPrecedenceClearInterruptAndRace(t *testing.T) {
 	assert.Equal(t, "timeout", ie.Value)
 	assert.NotErrorIs(t, err, moejs.ErrStepLimit)
 
-	// 2. Step overrun takes precedence over later external interrupt.
+	// 2. Step overrun takes precedence over later external interrupt, while
+	// preserving the later host interrupt via ClearInterruptSeq so it is not lost.
 	rt = moejs.NewRuntime(moejs.Options{MaxSteps: 50})
 	require.NoError(t, rt.SetGlobal("late", moejs.NativeFunc(func(r *moejs.Realm, _ moejs.Value, _ []moejs.Value) (moejs.Value, error) {
 		_, _ = rt.RunScript(loopScript)
@@ -563,7 +564,10 @@ func TestMaxStepsPrecedenceClearInterruptAndRace(t *testing.T) {
 	require.NoError(t, err)
 	_, err = rt.RunScript(callLate)
 	require.ErrorIs(t, err, moejs.ErrStepLimit)
-	assert.False(t, rt.Realm().Interrupted())
+	require.True(t, rt.Realm().Interrupted(), "later host interrupt must not be clobbered by takeOverrun")
+	require.ErrorAs(t, rt.Realm().CheckInterrupt(), &ie)
+	assert.Equal(t, "timeout", ie.Value)
+	rt.ClearInterrupt()
 
 	// 3. MaxAllocBytes fires before MaxSteps -> ErrAllocLimit wins.
 	rt = moejs.NewRuntime(moejs.Options{MaxAllocBytes: 64 << 10, MaxSteps: 100000})

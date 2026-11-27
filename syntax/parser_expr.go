@@ -30,8 +30,8 @@ func (p *parser) parseAssign(noIn bool) Expr {
 		return p.parseYield(noIn)
 	case LParen:
 		if p.ts {
-			if params, rest, ok := p.tryParseTSArrowHead(false); ok {
-				return p.parseArrowBody(start, params, rest, false, noIn)
+			if fn, ok := p.tryParseTSArrowHead(start, false, noIn); ok {
+				return fn
 			}
 		}
 		// A parenthesized arrow function is a whole AssignmentExpression;
@@ -46,8 +46,8 @@ func (p *parser) parseAssign(noIn bool) Expr {
 		lhs = p.parseConditionalFrom(x, start, noIn)
 	case Lt, Shl:
 		if p.ts {
-			if params, rest, ok := p.tryParseTSGenericArrow(false); ok {
-				return p.parseArrowBody(start, params, rest, false, noIn)
+			if fn, ok := p.tryParseTSGenericArrow(start, false, noIn); ok {
+				return fn
 			}
 		}
 		lhs = p.parseConditional(noIn)
@@ -70,13 +70,13 @@ func (p *parser) parseAssign(noIn bool) Expr {
 			}
 			if p.ts && !nl {
 				if tok == Lt || tok == Shl {
-					if params, rest, ok := p.tryParseTSGenericArrow(true); ok {
-						return p.parseArrowBody(start, params, rest, true, noIn)
+					if fn, ok := p.tryParseTSGenericArrow(start, true, noIn); ok {
+						return fn
 					}
 				}
 				if tok == LParen {
-					if params, rest, ok := p.tryParseTSArrowHead(true); ok {
-						return p.parseArrowBody(start, params, rest, true, noIn)
+					if fn, ok := p.tryParseTSArrowHead(start, true, noIn); ok {
+						return fn
 					}
 				}
 			}
@@ -243,7 +243,10 @@ func (p *parser) parseConditional(noIn bool) Expr {
 
 // parseConditionalTail parses the branches after `test ?`.
 func (p *parser) parseConditionalTail(test Expr, start int, noIn bool) Expr {
+	savedColon := p.colonCtx
+	p.colonCtx = colonTernary
 	cons := p.parseAssign(false)
+	p.colonCtx = savedColon
 	p.expect(Colon)
 	alt := p.parseAssign(noIn)
 	return &CondExpr{Span{start, p.prevEnd}, test, cons, alt}
@@ -479,7 +482,10 @@ func (p *parser) parseCallTail(x Expr, start int, allowCall bool) Expr {
 				x = &CallExpr{Span{start, p.prevEnd}, x, args, true}
 			case LBrack:
 				p.next()
+				savedColon := p.colonCtx
+				p.colonCtx = colonNone
 				idx := p.parseExpression(false)
+				p.colonCtx = savedColon
 				p.expect(RBrack)
 				x = &MemberExpr{Span{start, p.prevEnd}, x, idx, true, true}
 			case Template:
@@ -500,7 +506,10 @@ func (p *parser) parseCallTail(x Expr, start int, allowCall bool) Expr {
 			}
 		case LBrack:
 			p.next()
+			savedColon := p.colonCtx
+			p.colonCtx = colonNone
 			idx := p.parseExpression(false)
+			p.colonCtx = savedColon
 			p.expect(RBrack)
 			x = &MemberExpr{Span{start, p.prevEnd}, x, idx, true, false}
 		case LParen:
@@ -558,6 +567,8 @@ func (p *parser) parseMemberName() Expr {
 
 func (p *parser) parseArguments() []Expr {
 	p.expect(LParen)
+	savedColon := p.colonCtx
+	p.colonCtx = colonNone
 	var args []Expr
 	for p.tok != RParen {
 		if p.tok == Ellipsis {
@@ -575,6 +586,7 @@ func (p *parser) parseArguments() []Expr {
 			p.expect(Comma)
 		}
 	}
+	p.colonCtx = savedColon
 	p.next()
 	return args
 }
@@ -662,6 +674,8 @@ func (p *parser) parsePrimary() Expr {
 			return &ImportMeta{Span{start, p.prevEnd}}
 		}
 		p.expect(LParen)
+		savedColon := p.colonCtx
+		p.colonCtx = colonNone
 		src := p.parseAssign(false)
 		if p.eat(Comma) && p.tok != RParen {
 			// import(specifier, options) is import attributes', but no
@@ -673,6 +687,7 @@ func (p *parser) parsePrimary() Expr {
 			}
 			p.unsupported(opts, "import attribute syntax")
 		}
+		p.colonCtx = savedColon
 		p.expect(RParen)
 		return &ImportCall{Span{start, p.prevEnd}, src}
 	}
@@ -699,7 +714,10 @@ func (p *parser) parseTemplate(tagged bool) *TemplateLit {
 			break
 		}
 		p.next()
+		savedColon := p.colonCtx
+		p.colonCtx = colonNone
 		t.Exprs = append(t.Exprs, p.parseExpression(false))
+		p.colonCtx = savedColon
 		if p.tok != RBrace {
 			p.unexpected()
 		}
@@ -712,6 +730,8 @@ func (p *parser) parseTemplate(tagged bool) *TemplateLit {
 func (p *parser) parseArrayLit() Expr {
 	start := p.start
 	p.next()
+	savedColon := p.colonCtx
+	p.colonCtx = colonNone
 	arr := &ArrayLit{}
 	for p.tok != RBrack {
 		if p.eat(Comma) {
@@ -736,6 +756,7 @@ func (p *parser) parseArrayLit() Expr {
 			arr.restComma = true
 		}
 	}
+	p.colonCtx = savedColon
 	p.next()
 	arr.Span = Span{start, p.prevEnd}
 	return arr
@@ -754,7 +775,10 @@ func (p *parser) parsePropertyKey() (key Expr, computed bool) {
 		key = &BigIntLit{Span{start, p.end}, p.val}
 	case LBrack:
 		p.next()
+		savedColon := p.colonCtx
+		p.colonCtx = colonNone
 		key = p.parseAssign(false)
+		p.colonCtx = savedColon
 		p.expect(RBrack)
 		return key, true
 	default:
@@ -767,6 +791,8 @@ func (p *parser) parsePropertyKey() (key Expr, computed bool) {
 func (p *parser) parseObjectLit() Expr {
 	start := p.start
 	p.next()
+	savedColon := p.colonCtx
+	p.colonCtx = colonNone
 	obj := &ObjectLit{}
 	sawProto := false
 	for p.tok != RBrace {
@@ -792,6 +818,7 @@ func (p *parser) parseObjectLit() Expr {
 			}
 		}
 	}
+	p.colonCtx = savedColon
 	p.next()
 	obj.Span = Span{start, p.prevEnd}
 	return obj
@@ -889,6 +916,8 @@ func (p *parser) parseParenOrArrow(arrowOK, noIn bool) (Expr, bool) {
 		}
 		return p.parseArrowBody(start, nil, nil, false, noIn), true
 	}
+	savedColon := p.colonCtx
+	p.colonCtx = colonNone
 	var items []Expr
 	var rest Pattern
 	trailingComma := false
@@ -911,6 +940,7 @@ func (p *parser) parseParenOrArrow(arrowOK, noIn bool) (Expr, bool) {
 		}
 	}
 	rparen := p.start
+	p.colonCtx = savedColon
 	p.expect(RParen)
 	if p.tok == Arrow && !p.nlBefore {
 		if !arrowOK {
@@ -1347,6 +1377,8 @@ func (p *parser) parseFunctionRest(fn *Function, start int, allowOverload bool) 
 func (p *parser) parseFunctionBody(fn *Function, outerStrict bool) *BlockStmt {
 	start := p.start
 	p.expect(LBrace)
+	savedColon := p.colonCtx
+	p.colonCtx = colonNone
 	body := p.parseDirectives(fn)
 	for p.tok != RBrace {
 		if p.tok == EOF {
@@ -1355,6 +1387,7 @@ func (p *parser) parseFunctionBody(fn *Function, outerStrict bool) *BlockStmt {
 		poll(p.stop, len(body))
 		body = append(body, p.parseStatementListItem())
 	}
+	p.colonCtx = savedColon
 	p.strict = outerStrict
 	p.next()
 	return &BlockStmt{Span: Span{start, p.prevEnd}, Body: body}
@@ -1362,6 +1395,8 @@ func (p *parser) parseFunctionBody(fn *Function, outerStrict bool) *BlockStmt {
 
 func (p *parser) parseParams(fn *Function) {
 	p.expect(LParen)
+	savedColon := p.colonCtx
+	p.colonCtx = colonNone
 	first := true
 	for p.tok != RParen {
 		if p.ts && first && p.tok == KwThis {
@@ -1396,6 +1431,7 @@ func (p *parser) parseParams(fn *Function) {
 			p.expect(Comma)
 		}
 	}
+	p.colonCtx = savedColon
 	p.next()
 	p.finishParams(fn)
 }
@@ -1512,6 +1548,8 @@ func (p *parser) parseClass(requireName bool) *Class {
 	// All parts of a class are strict mode code, from its name on.
 	outerStrict := p.strict
 	p.strict = true
+	savedColon := p.colonCtx
+	p.colonCtx = colonNone
 	p.expect(KwClass)
 	c := &Class{}
 	if p.tok == Identifier || p.tok == KwLet {
@@ -1564,6 +1602,7 @@ func (p *parser) parseClass(requireName bool) *Class {
 		}
 		c.Members = append(c.Members, m)
 	}
+	p.colonCtx = savedColon
 	p.strict = outerStrict
 	p.next()
 	c.Span = Span{start, p.prevEnd}

@@ -37,6 +37,7 @@ type parser struct {
 	tsWrapped      map[Expr]struct{}   // expressions stripped of a TS assertion wrapper
 	tsFailMemo     map[uint64]struct{} // failed speculative (pos, rule, mode) attempts; persisted across backtracks
 	tsTicks        int                 // monotonic step counter for Options.Stop in TS loops
+	colonCtx       uint8               // enclosing colon context (colonNone / colonTernary / colonSwitchCase)
 	depthExceeded  bool                // enter() tripped MaxNestingDepth (checked by tryTS/peekTS)
 
 	// Statement context; saved and reset at every function boundary.
@@ -638,6 +639,8 @@ func (p *parser) checkLabelledFunction(body Stmt) {
 func (p *parser) parseBlock() *BlockStmt {
 	start := p.start
 	p.expect(LBrace)
+	savedColon := p.colonCtx
+	p.colonCtx = colonNone
 	p.blockDepth++
 	var body []Stmt
 	for p.tok != RBrace {
@@ -648,6 +651,7 @@ func (p *parser) parseBlock() *BlockStmt {
 		body = append(body, p.parseStatementListItem())
 	}
 	p.blockDepth--
+	p.colonCtx = savedColon
 	p.next()
 	return &BlockStmt{Span: Span{start, p.prevEnd}, Body: body}
 }
@@ -995,7 +999,10 @@ func (p *parser) parseSwitch() Stmt {
 			hasDefault = true
 		} else {
 			p.expect(KwCase)
+			savedColon := p.colonCtx
+			p.colonCtx = colonSwitchCase
 			c.Test = p.parseExpression(false)
+			p.colonCtx = savedColon
 		}
 		p.expect(Colon)
 		for p.tok != KwCase && p.tok != KwDefault && p.tok != RBrace {
@@ -1321,6 +1328,7 @@ func (p *parser) parseExport() Stmt {
 func (p *parser) parseExportDefault(start int) Stmt {
 	p.next()
 	var decl Node
+	bareIdent := false
 	switch p.tok {
 	case KwFunction:
 		st := p.parseFunctionDecl(p.start, false, false, p.ts)
@@ -1334,7 +1342,11 @@ func (p *parser) parseExportDefault(start int) Stmt {
 		if p.ts && p.isTSInterfaceDecl() {
 			return p.parseTSInterfaceDecl()
 		}
-		decl = p.parseAssign(false)
+		x := p.parseAssign(false)
+		decl = x
+		if id, ok := x.(*Ident); ok && !p.isParenthesized(id) && !p.isTSWrapped(id) {
+			bareIdent = true
+		}
 		p.semicolon()
 	case Identifier:
 		if p.isIdent("async") {
@@ -1358,10 +1370,14 @@ func (p *parser) parseExportDefault(start int) Stmt {
 		}
 		fallthrough
 	default:
-		decl = p.parseAssign(false)
+		x := p.parseAssign(false)
+		decl = x
+		if id, ok := x.(*Ident); ok && !p.isParenthesized(id) && !p.isTSWrapped(id) {
+			bareIdent = true
+		}
 		p.semicolon()
 	}
-	return &ExportDefault{Span{start, p.prevEnd}, decl}
+	return &ExportDefault{Span: Span{start, p.prevEnd}, Decl: decl, bareIdent: bareIdent}
 }
 
 // ---- Bindings ---------------------------------------------------------------
@@ -1415,6 +1431,8 @@ func (p *parser) parseBindingElement() Pattern {
 func (p *parser) parseObjectBindingPattern() Pattern {
 	start := p.start
 	p.next()
+	savedColon := p.colonCtx
+	p.colonCtx = colonNone
 	pat := &ObjectPattern{}
 	for p.tok != RBrace {
 		if p.eat(Ellipsis) {
@@ -1448,6 +1466,7 @@ func (p *parser) parseObjectBindingPattern() Pattern {
 			p.expect(Comma)
 		}
 	}
+	p.colonCtx = savedColon
 	p.next()
 	pat.Span = Span{start, p.prevEnd}
 	return pat
@@ -1456,6 +1475,8 @@ func (p *parser) parseObjectBindingPattern() Pattern {
 func (p *parser) parseArrayBindingPattern() Pattern {
 	start := p.start
 	p.next()
+	savedColon := p.colonCtx
+	p.colonCtx = colonNone
 	pat := &ArrayPattern{}
 	for p.tok != RBrack {
 		if p.eat(Comma) {
@@ -1474,6 +1495,7 @@ func (p *parser) parseArrayBindingPattern() Pattern {
 			p.expect(Comma)
 		}
 	}
+	p.colonCtx = savedColon
 	p.next()
 	pat.Span = Span{start, p.prevEnd}
 	return pat

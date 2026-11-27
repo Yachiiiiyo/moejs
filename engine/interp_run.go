@@ -31,9 +31,8 @@ func (r *Realm) run(fi int, fd *FunctionData, base int, env *Env, this Value, ca
 	fr := &st.frames[fi]
 	// A call starts at 0, a resumed generator at its saved pc with the
 	// environment depth in the high byte (generator.go).
-	pc := int(fr.pc)
-	envDepth := pc >> genDepthShift
-	pc &= 1<<genDepthShift - 1
+	envDepth := int(fr.pc >> genDepthShift)
+	pc := int(fr.pc & (1<<genDepthShift - 1))
 	var (
 		err    error
 		thrown Value
@@ -837,7 +836,7 @@ func (r *Realm) run(fi int, fd *FunctionData, base int, env *Env, this Value, ca
 						// slows every instruction) and does not reload regs
 						// and fr after a direct eval: the frame reruns from
 						// the next instruction, as a generator resumes.
-						st.frames[fi].pc = uint32(pc | envDepth<<genDepthShift)
+						st.frames[fi].pc = uint32(pc) | uint32(envDepth)<<genDepthShift
 						return r.run(fi, fd, base, env, coerced, callee)
 					}
 					if err == nil {

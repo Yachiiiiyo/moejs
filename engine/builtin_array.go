@@ -2141,6 +2141,7 @@ type flatTarget struct {
 	items []Value
 	obj   *Object
 	n     int64
+	work  int64
 }
 
 func (t *flatTarget) add(r *Realm, v Value) error {
@@ -2169,13 +2170,18 @@ func flattenIntoArray(r *Realm, target *flatTarget, source *Object, sourceLen in
 		return err
 	}
 	defer r.ExitCall()
+	if err := interruptEvery(r, target.work); err != nil {
+		return err
+	}
+	target.work++
 	argv := r.pushArgs(3)
 	defer r.popArgs(3)
 	argv[2] = ObjectValue(source)
 	for k := int64(0); k < sourceLen; k++ {
-		if err := interruptEvery(r, k); err != nil {
+		if err := interruptEvery(r, target.work); err != nil {
 			return err
 		}
+		target.work++
 		v, present, err := presentElement(r, source, k)
 		if err != nil {
 			return err
