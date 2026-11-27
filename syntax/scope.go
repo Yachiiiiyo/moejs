@@ -169,10 +169,13 @@ type resolver struct {
 	firstAwait int
 	err        *Error
 
-	scriptStrict bool               // the script has a "use strict" directive
-	earlyExports bool               // Options.EarlyExports
-	withs        int                // with statements enclosing the code being resolved
-	annexB       map[*FuncDecl]bool // block function declarations Annex B.3.2 applies to
+	scriptStrict   bool               // the script has a "use strict" directive
+	earlyExports   bool               // Options.EarlyExports
+	ts             bool               // Options.TypeScript
+	usedImports    map[*Binding]bool  // TypeScript: import bindings referenced as values
+	sideEffectReqs map[int]bool       // TypeScript: request indices with a bare side-effect import
+	withs          int                // with statements enclosing the code being resolved
+	annexB         map[*FuncDecl]bool // block function declarations Annex B.3.2 applies to
 
 	evalSites []*Scope  // scopes containing a direct eval call (see markEvalSites)
 	evalFrame *fnFrame  // the frame of the last one
@@ -182,14 +185,20 @@ type resolver struct {
 }
 
 func resolveModule(m *Module, opts Options) error {
-	r := &resolver{file: m.File, stop: opts.Stop, earlyExports: opts.EarlyExports, module: m, exports: make(map[string]bool)}
+	r := &resolver{file: m.File, stop: opts.Stop, earlyExports: opts.EarlyExports, ts: opts.TypeScript, module: m, exports: make(map[string]bool)}
 	return r.run(func() {
 		root := r.newScope(ScopeModule, m)
 		m.Scope = root
 		r.scope = root
 		r.hoist(root, m.Body, nil, true)
 		r.declareLexical(root, m.Body)
+		if r.ts {
+			r.elideTSDefaultTypeExport(root, m)
+		}
 		r.stmts(m.Body)
+		if r.ts {
+			r.elideTSImports()
+		}
 		r.finishFrame(r.frames[0])
 		r.markEvalSites()
 		m.HasDirectEval = len(r.evalSites) > 0
@@ -724,20 +733,36 @@ func (r *resolver) stmt(s Stmt) {
 			}
 			return
 		}
+		var keptSpecs []*ExportSpec
+		if r.ts {
+			keptSpecs = s.Specs[:0]
+		}
 		for _, spec := range s.Specs {
 			b := r.module.Scope.Lookup(spec.Local.Name)
 			if b == nil {
+				if r.ts && r.module.tsTypeNames[spec.Local.Name] {
+					continue
+				}
 				r.fail(spec.Local.Pos, "Export '"+spec.Local.Name+"' is not defined")
+			}
+			if r.ts {
+				keptSpecs = append(keptSpecs, spec)
 			}
 			spec.Local.Binding = b
 			switch b.Kind {
 			case BindImport:
+				if r.ts {
+					r.markImportUsed(b)
+				}
 				// Re-export of an imported binding: it names the
 				// exporter's binding, not a local one.
 				ie := r.importOf(b)
 				r.addReexport(&ReexportEntry{Name: spec.Exported.Name, Request: ie.Request, Import: ie.Name, Pos: spec.Pos})
 				continue
 			case BindImportNS:
+				if r.ts {
+					r.markImportUsed(b)
+				}
 				// Re-export of an imported namespace, as export * as:
 				// modules that re-export the same namespace export one
 				// binding.
@@ -746,6 +771,9 @@ func (r *resolver) stmt(s Stmt) {
 				continue
 			}
 			r.addExport(spec.Exported.Name, spec.Local.Name, b, spec.Pos)
+		}
+		if r.ts {
+			s.Specs = keptSpecs
 		}
 	case *ExportDefault:
 		r.exportDefault(s)
@@ -1251,6 +1279,12 @@ func (r *resolver) request(src *StringLit) int {
 // scope s.
 func (r *resolver) importDecl(s *Scope, d *ImportDecl) {
 	req := r.request(d.Source)
+	if r.ts && d.Default == nil && d.Namespace == nil && len(d.Specs) == 0 {
+		if r.sideEffectReqs == nil {
+			r.sideEffectReqs = make(map[int]bool)
+		}
+		r.sideEffectReqs[req] = true
+	}
 	add := func(id *Ident, name string, ns bool, pos int) {
 		kind := BindImport
 		if ns {
@@ -1467,6 +1501,9 @@ func (r *resolver) ident(id *Ident) {
 		return
 	}
 	id.Binding = b
+	if r.ts && (b.Kind == BindImport || b.Kind == BindImportNS) {
+		r.markImportUsed(b)
+	}
 	owner := r.ownerFrame(b)
 	last := len(r.frames) - 1
 	if owner != last {

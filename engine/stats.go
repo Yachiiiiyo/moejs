@@ -13,6 +13,12 @@ type Stats struct {
 	// AllocLimitHits is the cumulative number of allocation budget overruns
 	// recorded for this realm.
 	AllocLimitHits int64
+	// StepsUsed is the execution steps charged to the current or most recent
+	// outermost call.
+	StepsUsed int64
+	// StepLimitHits is the cumulative number of execution step budget overruns
+	// recorded for this realm.
+	StepLimitHits int64
 	// Interrupts is the cumulative number of Interrupt calls made on this realm.
 	Interrupts int64
 	// ICEntries is the number of inline cache slots allocated for this realm.
@@ -37,6 +43,8 @@ func (r *Realm) Stats() Stats {
 	if lz := r.lazy; lz != nil {
 		s.LiveBytes = lz.lastLive
 		s.AllocLimitHits = lz.allocLimitHits
+		s.StepsUsed = lz.stepUsed
+		s.StepLimitHits = lz.stepLimitHits
 		if j := lz.jobs; j != nil {
 			s.PendingJobs = len(j.queue) - j.head
 		}

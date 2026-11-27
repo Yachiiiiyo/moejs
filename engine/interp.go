@@ -364,10 +364,15 @@ func (r *Realm) enterFrame(fn *Object, fd *FunctionData, this Value, args []Valu
 		return Undefined(), r.interruptError()
 	}
 	code := fd.code
-	if fd.icBase == icUnbound {
-		if fd.meta.dyn != 0 {
-			return r.enterDynamic(fn, fd, this, args)
+	if fd.icBase == icUnbound && fd.meta.dyn != 0 {
+		return r.enterDynamic(fn, fd, this, args)
+	}
+	if r.lazy != nil && r.lazy.stepMax > 0 {
+		if err := r.chargeStepFrame(fn); err != nil {
+			return Undefined(), err
 		}
+	}
+	if fd.icBase == icUnbound {
 		fd.icBase = r.icBaseFor(fd.meta, code.ICCount)
 	}
 	st := &r.interp

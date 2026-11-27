@@ -194,13 +194,25 @@ func (p *btProg) exec(r *Realm, in *btInput, start int, sticky bool) ([]int, err
 	return nil, nil
 }
 
-// tick charges k steps against the interrupt budget.
+// tick charges k steps against the interrupt budget and, when a step budget is
+// active, charges one execution step per btCheckInterval stride.
 func (m *btMachine) tick(k int) error {
 	if m.budget -= k; m.budget > 0 {
 		return nil
 	}
+	overshoot := -m.budget
 	m.budget = btCheckInterval
-	return m.r.CheckInterrupt()
+	if err := m.r.CheckInterrupt(); err != nil {
+		return err
+	}
+	if m.r.lazy != nil && m.r.lazy.stepMax > 0 {
+		steps := int64(1)
+		if overshoot > 0 {
+			steps += int64(overshoot) / btCheckInterval
+		}
+		return m.r.chargeStepSlow(steps)
+	}
+	return nil
 }
 
 func (m *btMachine) push(kind int32, a, b, c int) {

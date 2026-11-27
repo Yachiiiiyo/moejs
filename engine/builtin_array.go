@@ -69,12 +69,19 @@ var arrayPrototypeMethods = []builtinDef{
 // between interrupt checks.
 const interruptStride = 4096
 
-// interruptEvery checks the interrupt flag once per interruptStride steps.
+// interruptEvery checks the interrupt flag and, when a step budget is active,
+// charges one execution step once per interruptStride steps.
 func interruptEvery(r *Realm, k int64) error {
 	if k&(interruptStride-1) != interruptStride-1 {
 		return nil
 	}
-	return r.CheckInterrupt()
+	if err := r.CheckInterrupt(); err != nil {
+		return err
+	}
+	if r.lazy != nil && r.lazy.stepMax > 0 {
+		return r.chargeStepSlow(1)
+	}
+	return nil
 }
 
 var commaString = asciiString(",")

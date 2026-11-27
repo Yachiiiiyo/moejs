@@ -743,8 +743,19 @@ func (m *natMachine) tick(k int) error {
 	if m.budget -= k; m.budget > 0 {
 		return nil
 	}
+	overshoot := -m.budget
 	m.budget = natCheckInterval
-	return m.r.CheckInterrupt()
+	if err := m.r.CheckInterrupt(); err != nil {
+		return err
+	}
+	if m.r.lazy != nil && m.r.lazy.stepMax > 0 {
+		steps := int64(1)
+		if overshoot > 0 {
+			steps += int64(overshoot) / natCheckInterval
+		}
+		return m.r.chargeStepSlow(steps)
+	}
+	return nil
 }
 
 func (m *natMachine) push(kind int32, a, b, c int) error {

@@ -655,31 +655,32 @@ func (r *Realm) run(fi int, fd *FunctionData, base int, env *Env, this Value, ca
 
 		// --- control flow ---
 		case bytecode.Jmp:
-			off := int(int16(w >> 16))
-			if off < 0 && r.interruptFlag.Load() != 0 {
-				return Undefined(), r.interruptError()
-			}
-			pc += off
+			goto jump
 		case bytecode.JmpT:
 			if ToBoolean(regs[a]) {
-				pc += int(int16(w >> 16))
+				goto jump
 			}
+			continue
 		case bytecode.JmpF:
 			if !ToBoolean(regs[a]) {
-				pc += int(int16(w >> 16))
+				goto jump
 			}
+			continue
 		case bytecode.JmpNullish:
 			if regs[a].IsNullish() {
-				pc += int(int16(w >> 16))
+				goto jump
 			}
+			continue
 		case bytecode.JmpNotNullish:
 			if !regs[a].IsNullish() {
-				pc += int(int16(w >> 16))
+				goto jump
 			}
+			continue
 		case bytecode.JmpNotUndef:
 			if !regs[a].IsUndefined() {
-				pc += int(int16(w >> 16))
+				goto jump
 			}
+			continue
 
 		// --- calls ---
 		case bytecode.Call:
@@ -817,65 +818,74 @@ func (r *Realm) run(fi int, fd *FunctionData, base int, env *Env, this Value, ca
 			regs, fr = st.stack[base:top:top], &st.frames[fi]
 		}
 
-		if err == nil {
-			continue
-		}
-		// --- unwinding ---
-		if err != errThrown {
-			switch e := err.(type) {
-			case *InterruptedError:
-				return Undefined(), err
-			case *Exception:
-				thrown = e.Value
-			case *genFrame:
-				return e.suspend(env, envDepth), nil // a generator suspends
-			case frameOpMarker: // CoerceThis, MapArguments, CallEval (sloppy.go)
-				var coerced Value
-				if coerced, err = r.frameOp(insns[ipc], code, regs, env, this, callee); err == errFrameOp {
-					// The loop never assigns this (a loop-carried this
-					// slows every instruction) and does not reload regs
-					// and fr after a direct eval: the frame reruns from
-					// the next instruction, as a generator resumes.
-					st.frames[fi].pc = uint32(pc | envDepth<<genDepthShift)
-					return r.run(fi, fd, base, env, coerced, callee)
+		if err != nil {
+			// --- unwinding ---
+			if err != errThrown {
+				switch e := err.(type) {
+				case *InterruptedError:
+					return Undefined(), err
+				case *Exception:
+					thrown = e.Value
+				case *genFrame:
+					return e.suspend(env, envDepth), nil // a generator suspends
+				case frameOpMarker: // CoerceThis, MapArguments, CallEval (sloppy.go)
+					var coerced Value
+					if coerced, err = r.frameOp(insns[ipc], code, regs, env, this, callee); err == errFrameOp {
+						// The loop never assigns this (a loop-carried this
+						// slows every instruction) and does not reload regs
+						// and fr after a direct eval: the frame reruns from
+						// the next instruction, as a generator resumes.
+						st.frames[fi].pc = uint32(pc | envDepth<<genDepthShift)
+						return r.run(fi, fd, base, env, coerced, callee)
+					}
+					if err == nil {
+						continue
+					}
+					// A direct eval's error, handled here: a jump back to
+					// the unwinding code would change the register
+					// allocation of the whole loop.
+					var ok bool
+					if thrown, ok = r.thrownValue(err); !ok {
+						return Undefined(), err // an interrupt
+					}
+				default:
+					thrown = r.hostErrorValue(err)
 				}
-				if err == nil {
-					continue
-				}
-				// A direct eval's error, handled here: a jump back to
-				// the unwinding code would change the register
-				// allocation of the whole loop.
-				var ok bool
-				if thrown, ok = r.thrownValue(err); !ok {
-					return Undefined(), err // an interrupt
-				}
-			default:
-				thrown = r.hostErrorValue(err)
 			}
-		}
-		h := findHandler(code.Handlers, uint32(ipc))
-		if h == nil {
-			if err == errThrown {
+			h := findHandler(code.Handlers, uint32(ipc))
+			if h == nil {
+				if err == errThrown {
+					return Undefined(), &Exception{Value: thrown}
+				}
+				if _, ok := err.(*Exception); ok {
+					return Undefined(), err
+				}
 				return Undefined(), &Exception{Value: thrown}
 			}
-			if _, ok := err.(*Exception); ok {
-				return Undefined(), err
+			for envDepth > int(h.StackDepth) {
+				env = env.parent
+				envDepth--
 			}
-			return Undefined(), &Exception{Value: thrown}
+			regs, fr = st.stack[base:top:top], &st.frames[fi]
+			if h.Kind == bytecode.HandlerCatch {
+				regs[h.Reg] = thrown
+			} else {
+				regs[h.Reg] = IntValue(1)
+				regs[h.Reg+1] = thrown
+			}
+			pc = int(h.Handler)
+			err = nil
 		}
-		for envDepth > int(h.StackDepth) {
-			env = env.parent
-			envDepth--
+		continue
+
+	jump:
+		off := int(int16(w >> 16))
+		if off < 0 && (r.interruptFlag.Load() != 0 || (r.lazy != nil && r.lazy.stepMax > 0)) {
+			if stepErr := r.stepBackEdge(); stepErr != nil {
+				return Undefined(), stepErr
+			}
 		}
-		regs, fr = st.stack[base:top:top], &st.frames[fi]
-		if h.Kind == bytecode.HandlerCatch {
-			regs[h.Reg] = thrown
-		} else {
-			regs[h.Reg] = IntValue(1)
-			regs[h.Reg+1] = thrown
-		}
-		pc = int(h.Handler)
-		err = nil
+		pc += off
 	}
 }
 

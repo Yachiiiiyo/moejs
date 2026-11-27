@@ -19,6 +19,12 @@ type Options struct {
 	// this variant of an import-free module only when an import cycle can
 	// call into it before its body ran (engine.LinkOptions.EarlyExports).
 	EarlyExports bool
+	// TypeScript enables in-parser TypeScript type stripping (matching Node.js
+	// --experimental-strip-types). Type-only syntax is erased directly into a
+	// standard JavaScript AST with original byte spans; runtime-emitting
+	// TypeScript constructs (enum, namespace, constructor parameter
+	// properties, import=/export=) fail with a *Error.
+	TypeScript bool
 	// Stop, when set, is called before every stopEvery-th statement of each
 	// statement list the parser and the resolver go through, the first
 	// included: an error it returns ends the parse, which returns that error

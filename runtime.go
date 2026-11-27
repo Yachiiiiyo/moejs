@@ -64,6 +64,15 @@ type Options struct {
 	// 512) before "Maximum call stack size exceeded". Zero or negative uses the
 	// default.
 	MaxCallDepth int
+	// MaxSteps is the execution step budget of one outermost Call,
+	// CallFunction, Load, RunScript, Get, ToGo, ToGoInto, Unmarshal,
+	// AppendJSON, Has, ParseJSON or FromGo, including the promise jobs they
+	// run before returning. A nested Call or CallFunction keeps the outer
+	// counter. The count only grows during the call and starts again at zero
+	// on the next outermost entry. When a step would exceed it, the runtime is
+	// interrupted with a *StepLimitError and the call returns
+	// *InterruptedError. Zero or negative means no budget.
+	MaxSteps int64
 }
 
 // Runtime is one JavaScript global environment with at most one loaded
@@ -94,10 +103,14 @@ type Runtime struct {
 	// caller's variadic slice does not escape and a call allocates nothing
 	// for its arguments once the stack has grown.
 	argStack []Value
-	// maxAlloc is the budget beginAlloc installs on the next Call, Load or
-	// RunScript. SetMaxAllocBytes updates it without touching a call that
-	// is already running.
+	// maxAlloc is the budget beginAlloc installs on the next Call,
+	// CallFunction, Load or RunScript. SetMaxAllocBytes updates it without
+	// touching a call that is already running.
 	maxAlloc int64
+	// maxSteps is the step budget beginAlloc installs on the next outermost
+	// entry. SetMaxSteps updates it without touching a call that is already
+	// running.
+	maxSteps int64
 }
 
 // NewRuntime creates a runtime.
@@ -105,6 +118,10 @@ func NewRuntime(opts Options) *Runtime {
 	maxAlloc := opts.MaxAllocBytes
 	if maxAlloc < 0 {
 		maxAlloc = 0
+	}
+	maxSteps := opts.MaxSteps
+	if maxSteps < 0 {
+		maxSteps = 0
 	}
 	rt := &Runtime{
 		realm: engine.NewRealmWith(engine.RealmOptions{
@@ -116,8 +133,10 @@ func NewRuntime(opts Options) *Runtime {
 			MaxResultNodes:     opts.MaxResultNodes,
 			MaxLiveBytes:       opts.MaxLiveBytes,
 			MaxCallDepth:       opts.MaxCallDepth,
+			MaxSteps:           maxSteps,
 		}),
 		maxAlloc: maxAlloc,
+		maxSteps: maxSteps,
 	}
 	if opts.Importer != nil {
 		rt.realm.SetImportHooks(opts.Importer.engineHooks())
@@ -126,10 +145,10 @@ func NewRuntime(opts Options) *Runtime {
 }
 
 // SetMaxAllocBytes sets the allocation budget used by the next outermost
-// Call, Load, RunScript, Get, ToGo, ToGoInto, Unmarshal, AppendJSON, Has,
-// ParseJSON or FromGo. It does not change a call that is already running,
-// and a nested Call does not install it either. A negative value means no
-// budget.
+// Call, CallFunction, Load, RunScript, Get, ToGo, ToGoInto, Unmarshal,
+// AppendJSON, Has, ParseJSON or FromGo. It does not change a call that is
+// already running, and a nested Call does not install it either. A negative
+// value means no budget.
 func (rt *Runtime) SetMaxAllocBytes(n int64) {
 	if n < 0 {
 		n = 0
@@ -138,9 +157,29 @@ func (rt *Runtime) SetMaxAllocBytes(n int64) {
 }
 
 // AllocatedBytes returns the bytes charged for the current or most recent
-// outermost entry (Call, Load, RunScript, Get, ToGo, ToGoInto, Unmarshal,
-// AppendJSON, Has, ParseJSON or FromGo).
+// outermost entry (Call, CallFunction, Load, RunScript, Get, ToGo, ToGoInto,
+// Unmarshal, AppendJSON, Has, ParseJSON or FromGo).
 func (rt *Runtime) AllocatedBytes() int64 { return rt.realm.AllocatedBytes() }
+
+// SetMaxSteps sets the execution step budget used by the next outermost
+// Call, CallFunction, Load, RunScript, Get, ToGo, ToGoInto, Unmarshal,
+// AppendJSON, Has, ParseJSON or FromGo. It does not change a call that is
+// already running, and a nested call does not install it either. Zero or a
+// negative value disables the budget.
+func (rt *Runtime) SetMaxSteps(n int64) {
+	if n < 0 {
+		n = 0
+	}
+	rt.maxSteps = n
+}
+
+// MaxSteps returns the execution step budget configured for the next outermost
+// entry (0 if unlimited).
+func (rt *Runtime) MaxSteps() int64 { return rt.maxSteps }
+
+// StepsUsed returns the execution steps charged for the current or most recent
+// outermost entry.
+func (rt *Runtime) StepsUsed() int64 { return rt.realm.StepsUsed() }
 
 // MeasureLive walks the live JS graph reachable from the runtime's roots
 // (including the loaded module's top-level environment, globals, module graph,
@@ -171,8 +210,9 @@ func (rt *Runtime) SetMaxLiveBytes(n int64) { rt.realm.SetMaxLiveBytes(n) }
 // cumulative counters.
 func (rt *Runtime) Stats() Stats { return rt.realm.Stats() }
 
-// beginAlloc starts the allocation budget of one outermost entry. A nested
-// Call, Load or RunScript keeps the caller's counter and limit.
+// beginAlloc starts the allocation and step budgets of one outermost entry. A
+// nested Call, CallFunction, Load or RunScript keeps the caller's counters and
+// limits.
 func (rt *Runtime) beginAlloc() {
 	if rt.realm.CallDepth() != 0 {
 		return
@@ -182,6 +222,11 @@ func (rt *Runtime) beginAlloc() {
 		n = 0
 	}
 	rt.realm.SetAllocBudget(n)
+	s := rt.maxSteps
+	if s < 0 {
+		s = 0
+	}
+	rt.realm.SetStepBudget(s)
 }
 
 // Realm returns the runtime's engine state, for host functions and tests
@@ -397,6 +442,47 @@ func (rt *Runtime) Call(h Hook, args ...Value) (res Value, err error) {
 	rt.argStack = append(rt.argStack, args...)
 	top := len(rt.argStack)
 	res, err = r.CallObject(fn, engine.Undefined(), rt.argStack[base:top:top])
+	clear(rt.argStack[base:top])
+	rt.argStack = rt.argStack[:base]
+	return res, err
+}
+
+// CallFunction invokes any JavaScript function value directly with the given
+// thisArg and arguments (for example methods of a stateful object returned by
+// a factory hook, callbacks, closures, bound functions, or callable proxies).
+// A non-callable fn returns ErrNotCallable; a throw is an *Exception, an
+// interrupt an *InterruptedError. If fn, thisArg, or any argument is a function
+// or generator of another runtime (or a bound function or proxy of one),
+// CallFunction returns ErrForeign.
+func (rt *Runtime) CallFunction(fn Value, thisArg Value, args ...Value) (res Value, err error) {
+	rt.beginAlloc()
+	r := rt.realm
+	base := len(rt.argStack)
+	defer rt.guard(&err, r.CallState(), base)
+	if !fn.IsObject() || !engine.IsCallable(fn) {
+		return engine.Undefined(), ErrNotCallable
+	}
+	// Bytecode checks for an interrupt when it is entered, natives do not.
+	// The release drops any jobs left queued, as the return of an
+	// interrupted call does.
+	if err := r.CheckInterrupt(); err != nil {
+		r.HoldJobs()
+		return engine.Undefined(), r.ReleaseJobs(err)
+	}
+	if r.IsForeign(fn) {
+		return engine.Undefined(), ErrForeign
+	}
+	if thisArg.IsObject() && thisArg.AsObject().HoldsCode() && r.IsForeign(thisArg) {
+		return engine.Undefined(), ErrForeign
+	}
+	for _, a := range args {
+		if a.IsObject() && a.AsObject().HoldsCode() && r.IsForeign(a) {
+			return engine.Undefined(), ErrForeign
+		}
+	}
+	rt.argStack = append(rt.argStack, args...)
+	top := len(rt.argStack)
+	res, err = r.CallObject(fn.AsObject(), thisArg, rt.argStack[base:top:top])
 	clear(rt.argStack[base:top])
 	rt.argStack = rt.argStack[:base]
 	return res, err
@@ -670,6 +756,14 @@ func (rt *Runtime) StackTrace(exc *Exception) string {
 		return ""
 	}
 	return rt.realm.StackTrace(exc.Value)
+}
+
+// ThrownValue returns the JavaScript value represented by err: Undefined() if
+// err is nil, exc.Value if err is or wraps an *Exception, or a new JS Error
+// object wrapping err (matching how a NativeFunc returning a Go error converts
+// it into a JS Error).
+func (rt *Runtime) ThrownValue(err error) Value {
+	return rt.realm.ThrownValue(err)
 }
 
 // guard is deferred by every method that can run JavaScript. A Go panic

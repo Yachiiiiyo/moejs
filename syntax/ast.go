@@ -60,6 +60,11 @@ type Module struct {
 	// HasDirectEval is set by the scope pass when a direct eval call
 	// appears in the module's code, at any depth.
 	Async, HasDirectEval bool
+
+	// tsTypeNames records top-level type-only local names declared by
+	// `type`, `interface`, `declare`, or stripped type-only imports when
+	// Options.TypeScript is set, for eliding type-only local export specifiers.
+	tsTypeNames map[string]bool
 }
 
 // Script is a parsed script. Strict is set when its directive prologue

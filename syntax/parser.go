@@ -22,14 +22,21 @@ type parser struct {
 	lexer
 	stop     func() error // Options.Stop
 	isModule bool
+	ts       bool // Options.TypeScript
 	awaitKw  bool // await is a keyword: in modules and async functions
 	yieldKw  bool // yield is a keyword in sloppy code: in generators
 	prevEnd  int  // end offset of the previously consumed token
 	depth    int  // recursion units in flight (MaxNestingDepth)
 
+	// tsTypeNames records top-level type-only local names declared in a
+	// TypeScript module (type aliases, interfaces, declare statements, and
+	// type-only imports) so local `export { T }` can elide them.
+	tsTypeNames map[string]bool
+
 	// Statement context; saved and reset at every function boundary.
 	funcDepth     int // functions of any kind enclosing the current position
 	nonArrowDepth int // non-arrow functions enclosing the current position
+	blockDepth    int // blocks enclosing the current position
 	inLoop        int32
 	inSwitch      int32
 	labels        []label
@@ -58,7 +65,7 @@ type label struct {
 func ParseModule(name, src string, opts Options) (*Module, error) {
 	p := newParser(name, src, opts, true)
 	m := &Module{}
-	if err := p.run(func() { m.Program = p.parseProgram() }); err != nil {
+	if err := p.run(func() { m.Program = p.parseProgram(); m.tsTypeNames = p.tsTypeNames }); err != nil {
 		return nil, err
 	}
 	if err := resolveModule(m, opts); err != nil {
@@ -84,7 +91,7 @@ func ParseScript(name, src string, opts Options) (*Script, error) {
 }
 
 func newParser(name, src string, opts Options, isModule bool) *parser {
-	p := &parser{stop: opts.Stop, isModule: isModule, awaitKw: isModule}
+	p := &parser{stop: opts.Stop, isModule: isModule, ts: opts.TypeScript, awaitKw: isModule}
 	p.html, p.strict = !isModule, isModule
 	p.lexer.init(newFile(name, src))
 	return p
@@ -437,12 +444,20 @@ func (p *parser) parseModuleItem() Stmt {
 	case KwImport:
 		if tok, _, _ := p.peek(); tok != LParen && tok != Dot {
 			if !p.isModule {
+				if p.ts && p.isTSImportEquals() {
+					p.fail(p.start, "TypeScript 'import =' is not supported in type-stripping mode")
+				}
 				p.fail(p.start, "Cannot use import statement outside a module")
 			}
 			return p.parseImport()
 		}
 	case KwExport:
 		if !p.isModule {
+			if p.ts {
+				if tok, _, _ := p.peek(); tok == Assign {
+					p.fail(p.start, "TypeScript 'export =' is not supported in type-stripping mode")
+				}
+			}
 			p.unexpected()
 		}
 		return p.parseExport()
@@ -454,10 +469,15 @@ func (p *parser) parseModuleItem() Stmt {
 func (p *parser) parseStatementListItem() Stmt {
 	switch p.tok {
 	case KwFunction:
-		return p.parseFunctionDecl(p.start, false, true)
+		return p.parseFunctionDecl(p.start, false, true, p.ts)
 	case KwClass:
 		return p.parseClassDecl(true)
 	case KwConst:
+		if p.ts {
+			if tok, nl, _ := p.peek(); tok == KwEnum && !nl {
+				p.fail(p.start, "TypeScript 'const enum' is not supported in type-stripping mode")
+			}
+		}
 		return p.parseVarDeclStmt(DeclConst)
 	case KwLet:
 		if p.strict || p.isLetDecl(false) {
@@ -469,12 +489,25 @@ func (p *parser) parseStatementListItem() Stmt {
 		}
 	case KwExport:
 		p.fail(p.start, "'import' and 'export' may only appear at the top level")
+	case KwEnum:
+		if p.ts {
+			p.fail(p.start, "TypeScript 'enum' is not supported in type-stripping mode")
+		}
+	case KwInterface:
+		if p.ts && p.isTSInterfaceDecl() {
+			return p.parseTSInterfaceDecl()
+		}
 	case Identifier:
 		if p.isIdent("async") {
 			if tok, nl, _ := p.peek(); tok == KwFunction && !nl {
 				start := p.start
 				p.next()
-				return p.parseFunctionDecl(start, true, true)
+				return p.parseFunctionDecl(start, true, true, p.ts)
+			}
+		}
+		if p.ts {
+			if st := p.tryParseTSDeclStmt(); st != nil {
+				return st
 			}
 		}
 	}
@@ -546,6 +579,10 @@ func (p *parser) parseStatement() Stmt {
 		p.fail(start, "Lexical declaration cannot appear in a single-statement context")
 	case KwConst:
 		p.fail(start, "Lexical declaration cannot appear in a single-statement context")
+	case KwEnum:
+		if p.ts {
+			p.fail(start, "TypeScript 'enum' is not supported in type-stripping mode")
+		}
 	case Identifier:
 		if p.isIdent("async") {
 			if tok, nl, _ := p.peek(); tok == KwFunction && !nl {
@@ -590,6 +627,7 @@ func (p *parser) checkLabelledFunction(body Stmt) {
 func (p *parser) parseBlock() *BlockStmt {
 	start := p.start
 	p.expect(LBrace)
+	p.blockDepth++
 	var body []Stmt
 	for p.tok != RBrace {
 		if p.tok == EOF {
@@ -598,6 +636,7 @@ func (p *parser) parseBlock() *BlockStmt {
 		poll(p.stop, len(body))
 		body = append(body, p.parseStatementListItem())
 	}
+	p.blockDepth--
 	p.next()
 	return &BlockStmt{Span: Span{start, p.prevEnd}, Body: body}
 }
@@ -620,6 +659,9 @@ func (p *parser) parseVarDecl(kind DeclKind, noIn, forHead bool) *VarDecl {
 		d.Target = p.parseBindingTarget()
 		if kind != DeclVar && !p.strict {
 			p.checkLexicalLet(d.Target)
+		}
+		if p.ts {
+			p.skipTSVarTypeAnnotation(d.Target)
 		}
 		if p.eat(Assign) {
 			d.Init = p.parseAssign(noIn)
@@ -685,8 +727,9 @@ func (p *parser) parseIfClause() Stmt {
 	if tok, _, _ := p.peek(); tok == Mul {
 		p.fail(start, "Generators can only be declared at the top level or inside a block.")
 	}
-	decl := p.parseFunctionDecl(start, false, true)
-	return &BlockStmt{Span: decl.Span, Body: []Stmt{decl}}
+	decl := p.parseFunctionDecl(start, false, true, false)
+	pos, end := decl.Range()
+	return &BlockStmt{Span: Span{pos, end}, Body: []Stmt{decl}}
 }
 
 func (p *parser) parseLoopBody() Stmt {
@@ -912,7 +955,7 @@ func (p *parser) parseLabeled() Stmt {
 			p.fail(fnStart, "Generators can only be declared at the top level or inside a block.")
 		}
 		p.pendingLabels = 0
-		decl := p.parseFunctionDecl(fnStart, false, true)
+		decl := p.parseFunctionDecl(fnStart, false, true, false)
 		return &LabeledStmt{Span{start, p.prevEnd}, lbl, decl}
 	}
 	p.labels = append(p.labels, label{name: name})
@@ -967,6 +1010,9 @@ func (p *parser) parseTry() Stmt {
 	if p.eat(KwCatch) {
 		if p.eat(LParen) {
 			t.Param = p.parseBindingTarget()
+			if p.ts && p.eat(Colon) {
+				p.skipTSType()
+			}
 			p.expect(RParen)
 		}
 		t.Handler = p.parseBlock()
@@ -1031,6 +1077,9 @@ func (p *parser) parseIdentifierName() *Ident {
 func (p *parser) parseImport() Stmt {
 	start := p.start
 	p.next()
+	if p.ts && p.isTSImportType() {
+		return p.parseTSImportType(start)
+	}
 	decl := &ImportDecl{}
 	if p.tok == String {
 		decl.Source = p.parseModuleSource()
@@ -1046,10 +1095,14 @@ func (p *parser) parseImport() Stmt {
 			p.unsupported(start, "import source")
 		}
 		decl.Default = p.parseBindingIdent()
+		if p.ts && p.tok == Assign {
+			p.fail(start, "TypeScript 'import =' is not supported in type-stripping mode")
+		}
 		if !p.eat(Comma) {
 			return p.finishImport(start, decl)
 		}
 	}
+	hadTypeSpec := false
 	switch p.tok {
 	case Mul:
 		p.next()
@@ -1061,6 +1114,32 @@ func (p *parser) parseImport() Stmt {
 	case LBrace:
 		p.next()
 		for p.tok != RBrace {
+			if p.ts && p.isTSTypeModifierInImportExport() {
+				hadTypeSpec = true
+				p.next() // consume `type`
+				impTok := p.tok
+				impPos := p.start
+				imported := p.parseModuleExportName()
+				var local *Ident
+				if p.isIdent("as") {
+					p.next()
+					local = p.parseBindingIdent()
+				} else {
+					if impTok == EscapedWord {
+						p.unexpectedAt(EscapedWord, impPos, "")
+					}
+					if impTok != Identifier {
+						p.fail(impPos, "Unexpected token '"+imported.Name+"'")
+					}
+					p.checkBindingName(imported)
+					local = imported
+				}
+				p.recordTSTypeName(local.Name)
+				if p.tok != RBrace {
+					p.expect(Comma)
+				}
+				continue
+			}
 			spec := &ImportSpec{Span: Span{p.start, 0}}
 			importedTok := p.tok
 			spec.Imported = p.parseModuleExportName()
@@ -1087,7 +1166,11 @@ func (p *parser) parseImport() Stmt {
 	default:
 		p.unexpected()
 	}
-	return p.finishImport(start, decl)
+	stmt := p.finishImport(start, decl)
+	if hadTypeSpec && decl.Default == nil && decl.Namespace == nil && len(decl.Specs) == 0 {
+		return &EmptyStmt{Span: decl.Span}
+	}
+	return stmt
 }
 
 func (p *parser) finishImport(start int, decl *ImportDecl) Stmt {
@@ -1107,6 +1190,11 @@ func (p *parser) finishImport(start int, decl *ImportDecl) Stmt {
 func (p *parser) parseExport() Stmt {
 	start := p.start
 	p.next()
+	if p.ts {
+		if st := p.tryParseTSExport(start); st != nil {
+			return st
+		}
+	}
 	switch p.tok {
 	case KwDefault:
 		return p.parseExportDefault(start)
@@ -1129,7 +1217,21 @@ func (p *parser) parseExport() Stmt {
 		p.next()
 		named := &ExportNamed{}
 		localToks := make([]Token, 0, 8)
+		hadTypeSpec := false
 		for p.tok != RBrace {
+			if p.ts && p.isTSTypeModifierInImportExport() {
+				hadTypeSpec = true
+				p.next() // consume `type`
+				p.parseModuleExportName()
+				if p.isIdent("as") {
+					p.next()
+					p.parseModuleExportName()
+				}
+				if p.tok != RBrace {
+					p.expect(Comma)
+				}
+				continue
+			}
 			spec := &ExportSpec{Span: Span{p.start, 0}}
 			localToks = append(localToks, p.tok)
 			spec.Local = p.parseModuleExportName()
@@ -1160,8 +1262,16 @@ func (p *parser) parseExport() Stmt {
 		}
 		p.semicolon()
 		named.Span = Span{start, p.prevEnd}
+		if hadTypeSpec && len(named.Specs) == 0 {
+			return &EmptyStmt{Span: named.Span}
+		}
 		return named
 	case KwVar, KwLet, KwConst:
+		if p.ts && p.tok == KwConst {
+			if tok, nl, _ := p.peek(); tok == KwEnum && !nl {
+				p.fail(p.start, "TypeScript 'const enum' is not supported in type-stripping mode")
+			}
+		}
 		kind := DeclVar
 		switch p.tok {
 		case KwLet:
@@ -1172,7 +1282,10 @@ func (p *parser) parseExport() Stmt {
 		decl := p.parseVarDeclStmt(kind)
 		return &ExportDecl{Span{start, p.prevEnd}, decl}
 	case KwFunction:
-		decl := p.parseFunctionDecl(p.start, false, true)
+		decl := p.parseFunctionDecl(p.start, false, true, p.ts)
+		if _, empty := decl.(*EmptyStmt); empty {
+			return decl
+		}
 		return &ExportDecl{Span{start, p.prevEnd}, decl}
 	case KwClass:
 		decl := p.parseClassDecl(true)
@@ -1182,7 +1295,10 @@ func (p *parser) parseExport() Stmt {
 			if tok, nl, _ := p.peek(); tok == KwFunction && !nl {
 				fstart := p.start
 				p.next()
-				decl := p.parseFunctionDecl(fstart, true, true)
+				decl := p.parseFunctionDecl(fstart, true, true, p.ts)
+				if _, empty := decl.(*EmptyStmt); empty {
+					return decl
+				}
 				return &ExportDecl{Span{start, p.prevEnd}, decl}
 			}
 		}
@@ -1196,15 +1312,36 @@ func (p *parser) parseExportDefault(start int) Stmt {
 	var decl Node
 	switch p.tok {
 	case KwFunction:
-		decl = p.parseFunctionDecl(p.start, false, false)
+		st := p.parseFunctionDecl(p.start, false, false, p.ts)
+		if _, empty := st.(*EmptyStmt); empty {
+			return st
+		}
+		decl = st
 	case KwClass:
 		decl = p.parseClassDecl(false)
+	case KwInterface:
+		if p.ts && p.isTSInterfaceDecl() {
+			return p.parseTSInterfaceDecl()
+		}
+		decl = p.parseAssign(false)
+		p.semicolon()
 	case Identifier:
 		if p.isIdent("async") {
 			if tok, nl, _ := p.peek(); tok == KwFunction && !nl {
 				fstart := p.start
 				p.next()
-				decl = p.parseFunctionDecl(fstart, true, false)
+				st := p.parseFunctionDecl(fstart, true, false, p.ts)
+				if _, empty := st.(*EmptyStmt); empty {
+					return st
+				}
+				decl = st
+				break
+			}
+		}
+		if p.ts && p.isIdent("abstract") {
+			if tok, nl, _ := p.peek(); tok == KwClass && !nl {
+				p.next()
+				decl = p.parseClassDecl(false)
 				break
 			}
 		}

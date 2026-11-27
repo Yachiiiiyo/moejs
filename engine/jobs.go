@@ -194,7 +194,7 @@ func (r *Realm) HoldJobs() { r.callDepth++ }
 // error of what ran held; ReleaseJobs returns it, or what the drain
 // returns in its place (see the file comment).
 func (r *Realm) ReleaseJobs(err error) error {
-	if r.callDepth--; r.callDepth == 0 && (r.jobsPending || r.allocMax > 0) {
+	if r.callDepth--; r.callDepth == 0 && (r.jobsPending || r.hasOverrun()) {
 		return r.endOutermost(err)
 	}
 	return err

@@ -90,6 +90,10 @@ type RealmOptions struct {
 	// before "Maximum call stack size exceeded". Zero or negative uses the
 	// default.
 	MaxCallDepth int
+
+	// MaxSteps is the execution step budget of one outermost entry. Zero or
+	// negative means no budget.
+	MaxSteps int64
 }
 
 // Intrinsics holds the intrinsic objects of a realm. A realm points at its
@@ -299,6 +303,11 @@ type realmLazy struct {
 	resultMaxNodes  int64
 	resultUsedNodes int64
 	maxCallDepth    int32 // 0 means default MaxCallDepth (512)
+	// Step budget state (steps.go).
+	stepMax       int64
+	stepUsed      int64
+	stepOverrun   *StepLimitError
+	stepLimitHits int64
 }
 
 // lazyState returns the realm's rarely used state, creating it on first use.
@@ -341,6 +350,9 @@ func NewRealmWith(opts RealmOptions) *Realm {
 	}
 	if opts.MaxCallDepth > 0 {
 		r.SetMaxCallDepth(opts.MaxCallDepth)
+	}
+	if opts.MaxSteps > 0 {
+		r.SetStepBudget(opts.MaxSteps)
 	}
 	return r
 }

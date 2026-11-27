@@ -111,11 +111,19 @@ func (r *Realm) chargeNote(n int64) {
 //
 //go:noinline
 func (r *Realm) chargeSlow(n int64) error {
-	if l := r.lazy; l != nil && l.allocOverrun != nil {
-		if r.interruptFlag.Load() == 0 {
-			r.Interrupt(l.allocOverrun)
+	if l := r.lazy; l != nil {
+		if l.allocOverrun != nil {
+			if r.interruptFlag.Load() == 0 {
+				r.Interrupt(l.allocOverrun)
+			}
+			return r.CheckInterrupt()
 		}
-		return r.CheckInterrupt()
+		if l.stepOverrun != nil {
+			if r.interruptFlag.Load() == 0 {
+				r.Interrupt(l.stepOverrun)
+			}
+			return r.CheckInterrupt()
+		}
 	}
 	if r.interruptFlag.Load() != 0 {
 		return r.CheckInterrupt()
@@ -146,7 +154,7 @@ func (r *Realm) chargeSlow(n int64) error {
 const allocStackLimit = 32
 
 // captureAllocStack captures and formats up to allocStackLimit active JS
-// frames without triggering further allocation charges.
+// frames without triggering further allocation or step budget charges.
 //
 //go:noinline
 func (r *Realm) captureAllocStack() string {
@@ -155,7 +163,17 @@ func (r *Realm) captureAllocStack() string {
 	}
 	savedMax := r.allocMax
 	r.allocMax = 0
-	defer func() { r.allocMax = savedMax }()
+	var savedStep int64
+	if r.lazy != nil {
+		savedStep = r.lazy.stepMax
+		r.lazy.stepMax = 0
+	}
+	defer func() {
+		r.allocMax = savedMax
+		if r.lazy != nil {
+			r.lazy.stepMax = savedStep
+		}
+	}()
 	var frames []StackFrame
 	if r.stackCaptureInto != nil {
 		var buf [allocStackLimit]StackFrame
@@ -173,42 +191,46 @@ func (r *Realm) captureAllocStack() string {
 }
 
 // endOutermost ends the outermost call into the realm: it runs the jobs the
-// call queued, then reports a budget overrun of the call (allocMax > 0 only)
-// in place of the call's own result, a JavaScript throw included, and
-// clears the interrupt the overrun published so the next call is not blamed
-// for it. The realm's objects may be half-updated after an overrun; the host
-// discards the runtime.
+// call queued, then reports any allocation or step budget overrun of the call
+// in place of the call's own result, a JavaScript throw included, and clears
+// the interrupt the overrun published so the next call is not blamed for it.
+// The realm's objects may be half-updated after an overrun; the host discards
+// the runtime.
 //
 //go:noinline
 func (r *Realm) endOutermost(err error) error {
 	if r.jobsPending {
 		err = r.endJob(err)
 	}
-	if r.allocMax <= 0 {
-		return err
-	}
-	return r.takeAllocOverrun(err)
+	return r.takeOverrun(err)
 }
 
 // FinishOutermost is the end of an outermost host entry that neither holds
 // jobs nor calls a function (Runtime.FromGo, ParseJSON, and the fast paths of
 // Unmarshal and ToGoInto). Inside a call it returns err unchanged.
 func (r *Realm) FinishOutermost(err error) error {
-	if r.callDepth != 0 || r.allocMax <= 0 {
+	if r.callDepth != 0 || !r.hasOverrun() {
 		return err
 	}
-	return r.takeAllocOverrun(err)
+	return r.takeOverrun(err)
 }
 
-func (r *Realm) takeAllocOverrun(err error) error {
+func (r *Realm) takeOverrun(err error) error {
 	l := r.lazy
-	if l == nil || l.allocOverrun == nil {
+	if l == nil {
 		return err
 	}
-	lim := l.allocOverrun
-	l.allocOverrun = nil
-	r.ClearInterrupt()
-	return &InterruptedError{Value: lim}
+	if lim := l.allocOverrun; lim != nil {
+		l.allocOverrun = nil
+		r.ClearInterrupt()
+		return &InterruptedError{Value: lim}
+	}
+	if lim := l.stepOverrun; lim != nil {
+		l.stepOverrun = nil
+		r.ClearInterrupt()
+		return &InterruptedError{Value: lim}
+	}
+	return err
 }
 
 // SetAllocBudget installs n as the allocation budget and zeroes the counter.

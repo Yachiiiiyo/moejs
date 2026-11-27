@@ -274,7 +274,7 @@ func (r *Realm) stackReceiver(v Value) (*Object, uint32) {
 	case v.IsBool():
 		proto, class = r.BooleanPrototype, ClassBoolean
 	case v.IsBigInt():
-		if r.BigIntPrototype == nil && (r.lazy == nil || r.lazy.allocOverrun == nil) {
+		if r.BigIntPrototype == nil && !r.hasOverrun() {
 			r.lateAt(lateBigInt)
 		}
 		proto, class = r.BigIntPrototype, ClassBigInt
@@ -658,7 +658,7 @@ func (r *Realm) stackStep(steps *int) bool {
 	if *steps%interruptStride == 0 && r.interruptFlag.Load() != 0 {
 		return true
 	}
-	return *steps >= interruptStride && r.lazy != nil && r.lazy.allocOverrun != nil
+	return *steps >= interruptStride && r.hasOverrun()
 }
 
 // isIdentifierName is V8's String::IsIdentifier.

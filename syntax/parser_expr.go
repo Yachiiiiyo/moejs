@@ -29,6 +29,13 @@ func (p *parser) parseAssign(noIn bool) Expr {
 	case KwYield:
 		return p.parseYield(noIn)
 	case LParen:
+		if p.ts && p.isTSArrowHead(false) {
+			params, rest := p.parseTSArrowParams(false)
+			if p.eat(Colon) {
+				p.skipTSReturnType()
+			}
+			return p.parseArrowBody(start, params, rest, false, noIn)
+		}
 		// A parenthesized arrow function is a whole AssignmentExpression;
 		// parsePrimary rejects one anywhere else. The nesting unit is the
 		// one parseUnary takes on the way to parsePrimary.
@@ -39,9 +46,20 @@ func (p *parser) parseAssign(noIn bool) Expr {
 			return x
 		}
 		lhs = p.parseConditionalFrom(x, start, noIn)
+	case Lt, Shl:
+		if p.ts && p.isTSGenericArrow() {
+			p.skipTSTypeParams()
+			params, rest := p.parseTSArrowParams(false)
+			if p.eat(Colon) {
+				p.skipTSReturnType()
+			}
+			return p.parseArrowBody(start, params, rest, false, noIn)
+		}
+		lhs = p.parseConditional(noIn)
 	case Identifier:
 		if p.isIdent("async") {
-			if tok, nl, _ := p.peek(); tok == Identifier && !nl {
+			tok, nl, _ := p.peek()
+			if tok == Identifier && !nl {
 				// async x => body
 				p.next()
 				param := p.parseBindingIdent()
@@ -52,6 +70,25 @@ func (p *parser) parseAssign(noIn bool) Expr {
 					p.fail(param.Pos, "Unexpected reserved word")
 				}
 				return p.parseArrowBody(start, []Pattern{param}, nil, true, noIn)
+			}
+			if p.ts && !nl {
+				if (tok == Lt || tok == Shl) && p.isTSAsyncGenericArrow() {
+					p.next() // consume `async`
+					p.skipTSTypeParams()
+					params, rest := p.parseTSArrowParams(true)
+					if p.eat(Colon) {
+						p.skipTSReturnType()
+					}
+					return p.parseArrowBody(start, params, rest, true, noIn)
+				}
+				if tok == LParen && p.isTSArrowHead(true) {
+					p.next() // consume `async`
+					params, rest := p.parseTSArrowParams(true)
+					if p.eat(Colon) {
+						p.skipTSReturnType()
+					}
+					return p.parseArrowBody(start, params, rest, true, noIn)
+				}
 			}
 		}
 		if tok, nl, _ := p.peek(); tok == Arrow && !nl {
@@ -265,6 +302,20 @@ func (p *parser) parseOperand(minPrec int, noIn bool) Expr {
 
 func (p *parser) parseBinaryRest(left Expr, start, minPrec int, noIn bool) Expr {
 	for {
+		if p.ts && !p.nlBefore && (p.isIdent("as") || p.isIdent("satisfies")) {
+			const relPrec = 7 // RelationalExpression precedence
+			if relPrec <= minPrec {
+				return left
+			}
+			isAs := p.val == "as"
+			p.next()
+			if isAs && p.tok == KwConst {
+				p.next()
+			} else {
+				p.skipTSType()
+			}
+			continue
+		}
 		op := p.tok
 		prec := binaryPrec(op)
 		if prec == 0 || prec <= minPrec || op == KwIn && noIn {
@@ -335,6 +386,17 @@ func (p *parser) parseUnary() Expr {
 		p.next()
 		x := p.parseUnary()
 		return &AwaitExpr{Span{start, p.prevEnd}, x}
+	case Lt, Shl:
+		if p.ts {
+			p.expectTSLt()
+			if p.tok == KwConst {
+				p.next()
+			} else {
+				p.skipTSType()
+			}
+			p.expectTSGt()
+			return p.parseUnary()
+		}
 	}
 	x := p.parseLeftHandSide()
 	if (p.tok == Inc || p.tok == Dec) && !p.nlBefore {
@@ -429,6 +491,16 @@ func (p *parser) parseCallTail(x Expr, start int, allowCall bool) Expr {
 				x = &MemberExpr{Span{start, p.prevEnd}, x, idx, true, true}
 			case Template:
 				p.fail(p.start, "Invalid tagged template on optional chain")
+			case Lt, Shl:
+				if !p.ts {
+					p.unexpected()
+				}
+				p.skipTSTypeArgs()
+				if p.tok != LParen {
+					p.unexpected()
+				}
+				args := p.parseArguments()
+				x = &CallExpr{Span{start, p.prevEnd}, x, args, true}
 			default:
 				x = &MemberExpr{Span: Span{start, 0}, Object: x, Prop: p.parseMemberName(), Optional: true}
 				x.(*MemberExpr).End = p.prevEnd
@@ -454,6 +526,21 @@ func (p *parser) parseCallTail(x Expr, start int, allowCall bool) Expr {
 			}
 			quasi := p.parseTemplate(true)
 			x = &TaggedTemplate{Span{start, p.prevEnd}, x, quasi}
+		case Not:
+			if !p.ts || p.nlBefore {
+				if inChain {
+					return &OptChain{Span{start, p.prevEnd}, x}
+				}
+				return x
+			}
+			p.next()
+		case Lt, Shl:
+			if !p.ts || !p.tryTSCallTypeArgs(allowCall) {
+				if inChain {
+					return &OptChain{Span{start, p.prevEnd}, x}
+				}
+				return x
+			}
 		default:
 			if inChain {
 				return &OptChain{Span{start, p.prevEnd}, x}
@@ -722,7 +809,7 @@ func (p *parser) parsePropertyBody(prop *Property) {
 	if p.eat(Mul) {
 		isGen = true
 	} else if p.tok == Identifier && !p.escaped && (p.val == "async" || p.val == "get" || p.val == "set") {
-		if tok, nl, _ := p.peek(); tok != Comma && tok != Colon && tok != LParen && tok != RBrace && tok != Assign && !(p.val == "async" && nl) {
+		if tok, nl, _ := p.peek(); tok != Comma && tok != Colon && tok != LParen && tok != RBrace && tok != Assign && !(p.ts && (tok == Lt || tok == Shl)) && !(p.val == "async" && nl) {
 			switch p.val {
 			case "async":
 				isAsync = true
@@ -739,8 +826,11 @@ func (p *parser) parsePropertyBody(prop *Property) {
 	}
 	keyTok := p.tok
 	prop.Key, prop.Computed = p.parsePropertyKey()
-	if p.tok == LParen {
-		fn := p.parseMethod(prop.Pos, prop.Key, prop.Computed, kind, isAsync, isGen)
+	if p.tok == LParen || (p.ts && (p.tok == Lt || p.tok == Shl)) {
+		if p.ts && (p.tok == Lt || p.tok == Shl) {
+			p.skipTSTypeParams()
+		}
+		fn := p.parseMethod(prop.Pos, prop.Key, prop.Computed, kind, isAsync, isGen, false)
 		prop.Value = fn
 		switch kind {
 		case FuncGetter:
@@ -1132,8 +1222,10 @@ func (p *parser) leaveFunction(fn *Function, saved funcContext) {
 }
 
 // parseFunctionDecl parses `function name(params) { body }` at start (which
-// may be the position of a preceding `async`).
-func (p *parser) parseFunctionDecl(start int, isAsync, requireName bool) *FuncDecl {
+// may be the position of a preceding `async`). In TypeScript mode when
+// allowOverload is true, an overload signature without a body is stripped to
+// an *EmptyStmt.
+func (p *parser) parseFunctionDecl(start int, isAsync, requireName, allowOverload bool) Stmt {
 	fn := &Function{IsAsync: isAsync, IsStrict: p.strict}
 	p.expect(KwFunction)
 	fn.IsGenerator = p.eat(Mul)
@@ -1142,7 +1234,12 @@ func (p *parser) parseFunctionDecl(start int, isAsync, requireName bool) *FuncDe
 	} else if requireName {
 		p.unexpected()
 	}
-	p.parseFunctionRest(fn, start)
+	if p.ts && (p.tok == Lt || p.tok == Shl) {
+		p.skipTSTypeParams()
+	}
+	if !p.parseFunctionRest(fn, start, allowOverload) {
+		return &EmptyStmt{Span{start, p.prevEnd}}
+	}
 	return &FuncDecl{fn.Span, fn}
 }
 
@@ -1160,24 +1257,32 @@ func (p *parser) parseFunctionExpr(start int, isAsync bool) *Function {
 	}
 	p.awaitKw, p.yieldKw = outerAwait, outerYield
 	p.reword()
-	p.parseFunctionRest(fn, start)
+	if p.ts && (p.tok == Lt || p.tok == Shl) {
+		p.skipTSTypeParams()
+	}
+	p.parseFunctionRest(fn, start, false)
 	return fn
 }
 
 // parseMethod parses the parameter list and body of an object or class
 // method whose key has just been parsed. A computed key names the method
-// at run time only.
-func (p *parser) parseMethod(start int, key Expr, computed bool, kind FuncKind, isAsync, isGen bool) *Function {
+// at run time only. When allowOverload is true and no body follows, returns
+// nil.
+func (p *parser) parseMethod(start int, key Expr, computed bool, kind FuncKind, isAsync, isGen, allowOverload bool) *Function {
 	fn := &Function{Kind: kind, IsAsync: isAsync, IsGenerator: isGen, IsStrict: p.strict}
 	if id, ok := key.(*Ident); ok && !computed {
 		fn.Name = &Ident{Span: id.Span, Name: id.Name}
 	}
-	p.parseFunctionRest(fn, start)
+	if !p.parseFunctionRest(fn, start, allowOverload) {
+		return nil
+	}
 	return fn
 }
 
-// parseFunctionRest parses `(params) { body }` into fn.
-func (p *parser) parseFunctionRest(fn *Function, start int) {
+// parseFunctionRest parses `(params) { body }` into fn. Returns false when
+// allowOverload is true and a bodyless TypeScript overload/abstract signature
+// was consumed.
+func (p *parser) parseFunctionRest(fn *Function, start int, allowOverload bool) bool {
 	saved := p.enterFunction(fn)
 	lparen := p.start
 	p.parseParams(fn)
@@ -1190,9 +1295,20 @@ func (p *parser) parseFunctionRest(fn *Function, start int) {
 	case fn.Kind == FuncSetter && len(fn.Params) != 1:
 		p.fail(lparen, "Setter must have exactly one formal parameter.")
 	}
+	if p.ts && p.eat(Colon) {
+		p.skipTSReturnType()
+	}
+	if allowOverload && p.tok != LBrace {
+		if p.tok == Semicolon || p.tok == RBrace || p.tok == EOF || p.nlBefore {
+			p.semicolon()
+			p.leaveFunction(fn, saved)
+			return false
+		}
+	}
 	fn.Body = p.parseFunctionBody(fn, saved.strict)
 	p.leaveFunction(fn, saved)
 	fn.Span = Span{start, p.prevEnd}
+	return true
 }
 
 // parseFunctionBody parses `{ body }`, starting with its directive
@@ -1216,9 +1332,24 @@ func (p *parser) parseFunctionBody(fn *Function, outerStrict bool) *BlockStmt {
 
 func (p *parser) parseParams(fn *Function) {
 	p.expect(LParen)
+	first := true
 	for p.tok != RParen {
+		if p.ts && first && p.tok == KwThis {
+			first = false
+			p.next()
+			p.expect(Colon)
+			p.skipTSType()
+			if p.tok != RParen {
+				p.expect(Comma)
+			}
+			continue
+		}
+		first = false
 		if p.eat(Ellipsis) {
 			fn.Rest = p.parseBindingTarget()
+			if p.ts && p.eat(Colon) {
+				p.skipTSType()
+			}
 			if p.tok == Assign {
 				p.fail(p.start, "Rest parameter may not have a default initializer")
 			}
@@ -1227,13 +1358,35 @@ func (p *parser) parseParams(fn *Function) {
 			}
 			break
 		}
-		fn.Params = append(fn.Params, p.parseBindingElement())
+		if p.ts && fn.Kind == FuncClassConstructor {
+			p.checkTSCtorParamProp()
+		}
+		fn.Params = append(fn.Params, p.parseParamElement())
 		if p.tok != RParen {
 			p.expect(Comma)
 		}
 	}
 	p.next()
 	p.finishParams(fn)
+}
+
+// parseParamElement parses one formal parameter binding element, skipping
+// optional TypeScript `?` and `: Type` annotations before `= default`.
+func (p *parser) parseParamElement() Pattern {
+	if !p.ts {
+		return p.parseBindingElement()
+	}
+	start := p.start
+	target := p.parseBindingTarget()
+	p.eat(Question)
+	if p.eat(Colon) {
+		p.skipTSType()
+	}
+	if !p.eat(Assign) {
+		return target
+	}
+	def := p.parseAssign(false)
+	return &AssignPattern{Span{start, p.prevEnd}, target, def}
 }
 
 // finishParams computes the parameter summary fields and rejects duplicate
@@ -1336,8 +1489,17 @@ func (p *parser) parseClass(requireName bool) *Class {
 	} else if requireName {
 		p.unexpected()
 	}
+	if p.ts && (p.tok == Lt || p.tok == Shl) {
+		p.skipTSTypeParams()
+	}
 	if p.eat(KwExtends) {
 		c.Super = p.parseLeftHandSide()
+		if p.ts && (p.tok == Lt || p.tok == Shl) {
+			p.skipTSTypeArgs()
+		}
+	}
+	if p.ts && p.eat(KwImplements) {
+		p.skipTSHeritageList()
 	}
 	p.expect(LBrace)
 	var privs map[string]*privateDecl
@@ -1346,6 +1508,9 @@ func (p *parser) parseClass(requireName bool) *Class {
 			continue
 		}
 		m := p.parseClassMember()
+		if m == nil {
+			continue
+		}
 		if fn, ok := m.Value.(*Function); ok && fn.Kind == FuncClassConstructor {
 			if c.Ctor != nil {
 				p.fail(m.Pos, "A class may only have one constructor")
@@ -1389,7 +1554,28 @@ func staticPropName(key Expr) string {
 
 func (p *parser) parseClassMember() *ClassMember {
 	m := &ClassMember{Span: Span{p.start, 0}}
-	if p.tok == KwStatic {
+	var isDeclare, isAbstract bool
+	if p.ts {
+		var isStatic, staticBlock bool
+		isStatic, isDeclare, isAbstract, staticBlock = p.parseTSClassModifiers()
+		m.Static = isStatic
+		if staticBlock {
+			m.Kind = ClassStaticBlock
+			fn := &Function{IsStrict: true}
+			saved := p.enterFunction(fn)
+			p.setAwaitKw(true) // reserved in a static block, as in a module
+			depth := p.funcDepth
+			p.funcDepth = 0 // `return` is not allowed in a static block
+			m.Body = p.parseBlock()
+			p.funcDepth = depth
+			p.leaveFunction(fn, saved)
+			m.End = p.prevEnd
+			return m
+		}
+		if p.tok == LBrack && p.trySkipTSClassIndexSig() {
+			return nil
+		}
+	} else if p.tok == KwStatic {
 		if tok, _, _ := p.peek(); tok != LParen && tok != Assign && tok != Semicolon && tok != RBrace {
 			m.Static = true
 			p.next()
@@ -1414,7 +1600,9 @@ func (p *parser) parseClassMember() *ClassMember {
 	if p.eat(Mul) {
 		isGen = true
 	} else if p.tok == Identifier && !p.escaped && (p.val == "async" || p.val == "get" || p.val == "set") {
-		if tok, nl, _ := p.peek(); tok != LParen && tok != Assign && tok != Semicolon && tok != RBrace && !(p.val == "async" && nl) && (tok != Mul || p.val == "async") {
+		if tok, nl, _ := p.peek(); tok != LParen && tok != Assign && tok != Semicolon && tok != RBrace &&
+			!(p.ts && (tok == Lt || tok == Shl || tok == Colon || tok == Question || tok == Not)) &&
+			!(p.val == "async" && nl) && (tok != Mul || p.val == "async") {
 			switch p.val {
 			case "async":
 				isAsync = true
@@ -1440,6 +1628,11 @@ func (p *parser) parseClassMember() *ClassMember {
 	} else {
 		m.Key, m.Computed = p.parsePropertyKey()
 	}
+	if p.ts {
+		if !p.eat(Question) && p.tok == Not && !p.nlBefore {
+			p.next()
+		}
+	}
 	name := ""
 	if !m.Computed {
 		name = staticPropName(m.Key)
@@ -1447,7 +1640,10 @@ func (p *parser) parseClassMember() *ClassMember {
 	if m.Static && name == "prototype" {
 		p.fail(keyPos, "Classes may not have a static property named 'prototype'")
 	}
-	if p.tok == LParen {
+	if p.tok == LParen || (p.ts && (p.tok == Lt || p.tok == Shl)) {
+		if p.ts && (p.tok == Lt || p.tok == Shl) {
+			p.skipTSTypeParams()
+		}
 		if !m.Static && name == "constructor" {
 			switch {
 			case kind == FuncGetter || kind == FuncSetter:
@@ -1459,7 +1655,14 @@ func (p *parser) parseClassMember() *ClassMember {
 			}
 			kind = FuncClassConstructor
 		}
-		m.Value = p.parseMethod(start, m.Key, m.Computed, kind, isAsync, isGen)
+		fn := p.parseMethod(start, m.Key, m.Computed, kind, isAsync, isGen, p.ts)
+		if fn == nil {
+			return nil
+		}
+		if isAbstract || isDeclare {
+			p.fail(m.Pos, "Abstract or ambient class method cannot have an implementation")
+		}
+		m.Value = fn
 		switch kind {
 		case FuncGetter:
 			m.Kind = ClassGetter
@@ -1478,13 +1681,22 @@ func (p *parser) parseClassMember() *ClassMember {
 		p.fail(keyPos, "Classes may not have a field named 'constructor'")
 	}
 	m.Kind = ClassField
+	if p.ts && p.eat(Colon) {
+		p.skipTSType()
+	}
 	if p.eat(Assign) {
+		if isAbstract || isDeclare {
+			p.fail(m.Pos, "Abstract or ambient class field cannot have an initializer")
+		}
 		fn := &Function{IsStrict: true}
 		saved := p.enterFunction(fn)
 		m.Value = p.parseAssign(false)
 		p.leaveFunction(fn, saved)
 	}
 	p.semicolon()
+	if isAbstract || isDeclare {
+		return nil
+	}
 	m.End = p.prevEnd
 	return m
 }

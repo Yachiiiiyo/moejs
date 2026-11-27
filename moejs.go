@@ -72,6 +72,9 @@ type (
 	// AllocLimitError is the Value of the *InterruptedError a call returns
 	// when it runs out of its allocation budget.
 	AllocLimitError = engine.AllocLimitError
+	// StepLimitError is the Value of the *InterruptedError a call returns
+	// when it runs out of its execution step budget.
+	StepLimitError = engine.StepLimitError
 	// LiveLimitError is returned by CheckLiveLimit when the live JS heap
 	// exceeds Options.MaxLiveBytes.
 	LiveLimitError = engine.LiveLimitError
@@ -116,6 +119,10 @@ var (
 	// errors.Is reports it for the *InterruptedError a call returns,
 	// because that error unwraps to an *AllocLimitError.
 	ErrAllocLimit = engine.ErrAllocLimit
+	// ErrStepLimit is the sentinel for an execution step budget overrun.
+	// errors.Is reports it for the *InterruptedError a call returns,
+	// because that error unwraps to a *StepLimitError.
+	ErrStepLimit = engine.ErrStepLimit
 	// ErrResultTooLarge is returned by ToGo, Unmarshal, ToGoInto and
 	// AppendJSON when the estimated result exceeds MaxResultBytes or
 	// MaxResultNodes. The runtime is not interrupted.
