@@ -323,6 +323,287 @@ func TestCompileTSLinkCycleEarlyExports(t *testing.T) {
 	assert.Equal(t, map[string]any{"earlyErr": "ReferenceError", "after": int64(99)}, v)
 }
 
+func TestCompileTSLinkedImportMetaInCycle(t *testing.T) {
+	// Pre-linking an import-free TS module that uses import.meta / import()
+	// must preserve its TS mode when subsequently linked into a cyclic graph.
+	leaf, err := moejs.CompileTS("leaf.ts", `
+		let val: number = 99;
+		export function getVal(): number { return val; }
+		export const meta: any = import.meta;
+	`)
+	require.NoError(t, err)
+	assert.Nil(t, leaf.Requests())
+
+	linkedLeaf, err := moejs.Link(leaf, nil)
+	require.NoError(t, err)
+
+	bMod, err := moejs.CompileTS("b.ts", `
+		import { callLeaf } from "./a";
+		export let earlyErr: string = "";
+		try { callLeaf(); } catch (e: unknown) { earlyErr = (e as Error).name; }
+	`)
+	require.NoError(t, err)
+
+	aMod, err := moejs.CompileTS("a.ts", `
+		import { earlyErr } from "./b";
+		import { getVal } from "./leaf";
+		export function callLeaf(): number { return getVal(); }
+		export function result(): { earlyErr: string; after: number } {
+			return { earlyErr, after: getVal() };
+		}
+	`)
+	require.NoError(t, err)
+
+	mods := map[string]*moejs.Module{"./a": aMod, "./b": bMod, "./leaf": linkedLeaf}
+	linked, err := moejs.Link(aMod, func(_ moejs.Referrer, spec string) (*moejs.Module, error) {
+		return mods[spec], nil
+	})
+	require.NoError(t, err)
+
+	rt := moejs.NewRuntime(moejs.Options{})
+	require.NoError(t, rt.Load(linked))
+	hook, err := linked.Hook("result")
+	require.NoError(t, err)
+	res, err := rt.Call(hook)
+	require.NoError(t, err)
+	v, err := rt.ToGo(res)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{"earlyErr": "ReferenceError", "after": int64(99)}, v)
+
+	// Also verify dynamic import() leaf pre-linked with Link(leaf2, nil).
+	leaf2, err := moejs.CompileTS("leaf2.ts", `
+		let val: number = 77;
+		export function getVal(): number { return val; }
+		export function dyn(s: string): Promise<unknown> { return import(s); }
+	`)
+	require.NoError(t, err)
+	linkedLeaf2, err := moejs.Link(leaf2, nil)
+	require.NoError(t, err)
+	mods2 := map[string]*moejs.Module{"./a": aMod, "./b": bMod, "./leaf": linkedLeaf2}
+	linked2, err := moejs.Link(aMod, func(_ moejs.Referrer, spec string) (*moejs.Module, error) {
+		return mods2[spec], nil
+	})
+	require.NoError(t, err)
+	rt2 := moejs.NewRuntime(moejs.Options{})
+	require.NoError(t, rt2.Load(linked2))
+	hook2, err := linked2.Hook("result")
+	require.NoError(t, err)
+	res2, err := rt2.Call(hook2)
+	require.NoError(t, err)
+	v2, err := rt2.ToGo(res2)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{"earlyErr": "ReferenceError", "after": int64(77)}, v2)
+}
+
+func TestCompileTSAuditRegressionsRuntime(t *testing.T) {
+	t.Run("accessor rejected", func(t *testing.T) {
+		_, err := moejs.CompileTS("acc.ts", `class C { accessor x: number = 1; }`)
+		var se *moejs.SyntaxError
+		require.ErrorAs(t, err, &se)
+		assert.Contains(t, se.Message, "accessor")
+	})
+
+	t.Run("class modifiers ASI, static static, eatTSGt, async as, arrow defaults, keyof arithmetic", func(t *testing.T) {
+		src := `
+			class A {
+				readonly
+				x = 1
+			}
+			class B {
+				declare
+				x = 2
+			}
+			class C {
+				static static
+				x = 3
+			}
+			class D {
+				readonly
+				*gen() { yield 7; }
+			}
+			function id<T>(v: T): T { return v; }
+			const async: any = 42;
+			const a: any = 10;
+			const m = new Map<string, number>([["k", 5]]);
+			type keyof = number;
+			type readonly = number;
+
+			const fArrow1 = (n: number): Array<number>=> [n];
+			const fArrow2 = (n: number): Map<string, Array<number>>=> new Map([["a", [n]]]);
+			const fDef1 = (x: number = a! / 2) => x;
+			const fDef2 = (fn: any = <T, U>(p: T, q: U) => p) => fn(11, 22);
+			const fDef3 = (x: any = <Map<string, number>>m) => x.get("k");
+			const fDef4 = (x: any = function(cond: boolean, s: string) { if (cond) /}/.test(s); return 42; }) => x(true, "}");
+			const fDef5 = (x: string = ` + "`${/}`/}`" + `) => x;
+			const inst = id<number>
+			let g = 13
+
+			export async function run(): Promise<Record<string, unknown>> {
+				const fa1 = async as => as + 1;
+				const fa2 = async satisfies => satisfies + 2;
+				return {
+					aHasReadonly: Object.hasOwn(new A(), "readonly"),
+					aX: new A().x,
+					bHasDeclare: Object.hasOwn(new B(), "declare"),
+					bX: new B().x,
+					cStaticStatic: Object.hasOwn(C, "static"),
+					cStaticX: Object.hasOwn(C, "x"),
+					cInstX: new C().x,
+					dHasReadonly: Object.hasOwn(new D(), "readonly"),
+					dGen: new D().gen().next().value,
+					gtArrow1: fArrow1(9)[0],
+					gtArrow2: fArrow2(8).get("a")![0],
+					gtStrictEq: (10 as Array<number>===10),
+					gtEq: (10 as Array<number>==10),
+					gtFnEq: (id<Array<number>>===id),
+					gtUShr: ((16 as any) as Array<number>>>>1),
+					gtUShr2: ((16 as any) as Map<string, Array<number>>>>>1),
+					asyncAs: async as number,
+					asyncSat: async satisfies number,
+					asyncAsArrow: await fa1(41),
+					asyncSatArrow: await fa2(40),
+					def1: fDef1(),
+					def2: fDef2(),
+					def3: fDef3(),
+					def4: fDef4(),
+					def5: fDef5(),
+					instLet: inst(g),
+					keyofPlus: a as keyof + 1,
+					readonlyMinus: a as readonly - 1,
+				};
+			}
+		`
+		mod, err := moejs.CompileTS("reg.ts", src)
+		require.NoError(t, err)
+		rt := moejs.NewRuntime(moejs.Options{})
+		require.NoError(t, rt.Load(mod))
+		hook, err := mod.Hook("run")
+		require.NoError(t, err)
+		res, err := rt.Call(hook)
+		require.NoError(t, err)
+		state, val, ok := moejs.PromiseResult(res)
+		require.True(t, ok)
+		require.Equal(t, moejs.PromiseFulfilled, state)
+		got, err := rt.ToGo(val)
+		require.NoError(t, err)
+		assert.Equal(t, map[string]any{
+			"aHasReadonly":  true,
+			"aX":            int64(1),
+			"bHasDeclare":   true,
+			"bX":            int64(2),
+			"cStaticStatic": true,
+			"cStaticX":      false,
+			"cInstX":        int64(3),
+			"dHasReadonly":  true,
+			"dGen":          int64(7),
+			"gtArrow1":      int64(9),
+			"gtArrow2":      int64(8),
+			"gtStrictEq":    true,
+			"gtEq":          true,
+			"gtFnEq":        true,
+			"gtUShr":        int64(8),
+			"gtUShr2":       int64(8),
+			"asyncAs":       int64(42),
+			"asyncSat":      int64(42),
+			"asyncAsArrow":  int64(42),
+			"asyncSatArrow": int64(42),
+			"def1":          int64(5),
+			"def2":          int64(11),
+			"def3":          int64(5),
+			"def4":          int64(42),
+			"def5":          "/}`/",
+			"instLet":       int64(13),
+			"keyofPlus":     int64(11),
+			"readonlyMinus": int64(9),
+		}, got)
+	})
+
+	t.Run("export { type as as } and import { type as as } at runtime", func(t *testing.T) {
+		exporter, err := moejs.CompileTS("exp.ts", `
+			const type = 77;
+			export { type as as };
+		`)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"as"}, exporter.Exports())
+
+		srcMod, err := moejs.CompileTS("src.ts", `
+			export const type = 88;
+		`)
+		require.NoError(t, err)
+
+		importer, err := moejs.CompileTS("imp.ts", `
+			import { type as as } from "./src";
+			export function val(): number { return as; }
+		`)
+		require.NoError(t, err)
+		linked, err := moejs.Link(importer, func(_ moejs.Referrer, spec string) (*moejs.Module, error) {
+			require.Equal(t, "./src", spec)
+			return srcMod, nil
+		})
+		require.NoError(t, err)
+
+		rt := moejs.NewRuntime(moejs.Options{})
+		require.NoError(t, rt.Load(linked))
+		h, err := linked.Hook("val")
+		require.NoError(t, err)
+		v, err := rt.Call(h)
+		require.NoError(t, err)
+		gv, err := rt.ToGo(v)
+		require.NoError(t, err)
+		assert.Equal(t, int64(88), gv)
+	})
+
+	t.Run("export {} from side-effect executes even when imports are elided", func(t *testing.T) {
+		sideEffect, err := moejs.CompileTS("se.ts", `
+			(globalThis as any).__seRan = true;
+		`)
+		require.NoError(t, err)
+
+		entry, err := moejs.CompileTS("entry.ts", `
+			import { Unused } from "./unused";
+			export {} from "./se";
+			export type T = Unused;
+			export function ran(): boolean { return Boolean((globalThis as any).__seRan); }
+		`)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"./se"}, entry.Requests())
+
+		linked, err := moejs.Link(entry, func(_ moejs.Referrer, spec string) (*moejs.Module, error) {
+			require.Equal(t, "./se", spec)
+			return sideEffect, nil
+		})
+		require.NoError(t, err)
+
+		rt := moejs.NewRuntime(moejs.Options{})
+		require.NoError(t, rt.Load(linked))
+		h, err := linked.Hook("ran")
+		require.NoError(t, err)
+		v, err := rt.Call(h)
+		require.NoError(t, err)
+		gv, err := rt.ToGo(v)
+		require.NoError(t, err)
+		assert.Equal(t, true, gv)
+	})
+
+	t.Run("declare const + export default exports runtime global", func(t *testing.T) {
+		mod, err := moejs.CompileTS("host.ts", `
+			declare const HOST_VAL: number;
+			export default HOST_VAL;
+		`)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"default"}, mod.Exports())
+
+		rt := moejs.NewRuntime(moejs.Options{})
+		require.NoError(t, rt.SetGlobal("HOST_VAL", moejs.Int(1234)))
+		require.NoError(t, rt.Load(mod))
+		def, ok := rt.Export("default")
+		require.True(t, ok)
+		gv, err := rt.ToGo(def)
+		require.NoError(t, err)
+		assert.Equal(t, int64(1234), gv)
+	})
+}
+
 func TestCompileTSRealXLyraPlugins(t *testing.T) {
 	baseDir := "/Users/nanako/WorkSpace/Yachiyo/xlyra-plugins"
 	if _, err := os.Stat(baseDir); err != nil {

@@ -90,6 +90,9 @@ func uriEncode(r *Realm, v Value, unescaped *uriSet) (Value, error) {
 		str := f.asciiStr()
 		extra := 0
 		for i := range len(str) {
+			if err := interruptEvery(r, int64(i)); err != nil {
+				return Undefined(), err
+			}
 			if !unescaped.has(str[i]) {
 				extra += 2
 			}
@@ -102,6 +105,9 @@ func uriEncode(r *Realm, v Value, unescaped *uriSet) (Value, error) {
 		}
 		b := make([]byte, 0, len(str)+extra)
 		for i := range len(str) {
+			if err := interruptEvery(r, int64(i)); err != nil {
+				return Undefined(), err
+			}
 			c := str[i]
 			if unescaped.has(c) {
 				b = append(b, c)
@@ -114,7 +120,10 @@ func uriEncode(r *Realm, v Value, unescaped *uriSet) (Value, error) {
 	u := f.utf16Slice()
 	b := make([]byte, 0, len(u)*3)
 	var tmp [4]byte
-	for i := 0; i < len(u); i++ {
+	for i, steps := 0, int64(0); i < len(u); i, steps = i+1, steps+1 {
+		if err := interruptEvery(r, steps); err != nil {
+			return Undefined(), err
+		}
 		c := u[i]
 		if c < 0x80 {
 			if unescaped.has(byte(c)) {
@@ -152,6 +161,9 @@ func uriDecode(r *Realm, v Value, reserved *uriSet) (Value, error) {
 	n := s.Len()
 	first := -1
 	for i := range n {
+		if err := interruptEvery(r, int64(i)); err != nil {
+			return Undefined(), err
+		}
 		if s.At(i) == '%' {
 			first = i
 			break
@@ -168,7 +180,10 @@ func uriDecode(r *Realm, v Value, reserved *uriSet) (Value, error) {
 	var sb StringBuilder
 	sb.Grow(n)
 	sb.WriteString(s.Substring(0, first))
-	for k := first; k < n; k++ {
+	for k, steps := first, int64(0); k < n; k, steps = k+1, steps+1 {
+		if err := interruptEvery(r, steps); err != nil {
+			return Undefined(), err
+		}
 		c := s.At(k)
 		if c != '%' {
 			sb.WriteUnit(c)

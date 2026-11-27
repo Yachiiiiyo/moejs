@@ -189,6 +189,14 @@ func (rt *Runtime) MeasureLive() int64 {
 	return rt.realm.MeasureLiveWith(rt.env, rt.argStack...)
 }
 
+// MeasureLiveWith is MeasureLive including additional host-held root values
+// (such as stateful filter objects or callbacks retained outside the module
+// environment) combined with the loaded module environment and active argument
+// stack in one unified graph walk. It does not mutate rt's argument stack.
+func (rt *Runtime) MeasureLiveWith(extraRoots ...Value) int64 {
+	return rt.realm.MeasureLiveWith(rt.env, rt.liveRoots(extraRoots)...)
+}
+
 // CheckLiveLimit checks the runtime's live JS heap against Options.MaxLiveBytes
 // (typically called right after ReleaseCallData before returning a pooled
 // runtime to its pool). When MaxLiveBytes > 0, it runs MeasureLive (updating
@@ -196,6 +204,27 @@ func (rt *Runtime) MeasureLive() int64 {
 // Live > Limit. Returns nil when MaxLiveBytes <= 0 or within limit.
 func (rt *Runtime) CheckLiveLimit() error {
 	return rt.realm.CheckLiveLimitWith(rt.env, rt.argStack...)
+}
+
+// CheckLiveLimitWith is CheckLiveLimit including additional host-held root
+// values combined with the loaded module environment and active argument stack
+// in one unified graph walk (updating Stats().LiveBytes once with the combined
+// total). It does not mutate rt's argument stack.
+func (rt *Runtime) CheckLiveLimitWith(extraRoots ...Value) error {
+	return rt.realm.CheckLiveLimitWith(rt.env, rt.liveRoots(extraRoots)...)
+}
+
+func (rt *Runtime) liveRoots(extraRoots []Value) []Value {
+	if len(extraRoots) == 0 {
+		return rt.argStack
+	}
+	if len(rt.argStack) == 0 {
+		return extraRoots
+	}
+	roots := make([]Value, len(rt.argStack)+len(extraRoots))
+	copy(roots, rt.argStack)
+	copy(roots[len(rt.argStack):], extraRoots)
+	return roots
 }
 
 // MaxLiveBytes returns the live heap threshold checked by CheckLiveLimit
@@ -253,6 +282,10 @@ func (rt *Runtime) SetGlobal(name string, v any) (err error) {
 // its `name` and `length` properties; a negative length is 0, as no
 // function's length is negative.
 func (rt *Runtime) Function(name string, length int, fn NativeFunc) Value {
+	if rt.realm.CallDepth() == 0 {
+		saved := rt.realm.PauseAllocBudget()
+		defer rt.realm.ResumeAllocBudget(saved)
+	}
 	return engine.ObjectValue(rt.realm.NewNativeFunction(engine.FromGoString(name), max(length, 0), fn))
 }
 
@@ -422,6 +455,11 @@ func (rt *Runtime) Call(h Hook, args ...Value) (res Value, err error) {
 	rt.beginAlloc()
 	r := rt.realm
 	base := len(rt.argStack)
+	defer func() {
+		if err != nil {
+			res = engine.Undefined()
+		}
+	}()
 	defer rt.guard(&err, r.CallState(), base)
 	fn, err := rt.lookup(h)
 	if err != nil {
@@ -458,6 +496,11 @@ func (rt *Runtime) CallFunction(fn Value, thisArg Value, args ...Value) (res Val
 	rt.beginAlloc()
 	r := rt.realm
 	base := len(rt.argStack)
+	defer func() {
+		if err != nil {
+			res = engine.Undefined()
+		}
+	}()
 	defer rt.guard(&err, r.CallState(), base)
 	if !fn.IsObject() || !engine.IsCallable(fn) {
 		return engine.Undefined(), ErrNotCallable
@@ -621,7 +664,10 @@ func (rt *Runtime) ClearInterrupt() { rt.realm.ClearInterrupt() }
 func (rt *Runtime) FromGo(v any) (Value, error) {
 	rt.beginAlloc()
 	val, err := rt.realm.FromGo(v)
-	return val, rt.finishOuter(err)
+	if err = rt.finishOuter(err); err != nil {
+		return engine.Undefined(), err
+	}
+	return val, nil
 }
 
 // ParseJSON is JSON.parse of b. Nesting deeper than 10,000 arrays and
@@ -629,7 +675,10 @@ func (rt *Runtime) FromGo(v any) (Value, error) {
 func (rt *Runtime) ParseJSON(b []byte) (Value, error) {
 	rt.beginAlloc()
 	val, err := rt.realm.JSONParseGoString(string(b))
-	return val, rt.finishOuter(err)
+	if err = rt.finishOuter(err); err != nil {
+		return engine.Undefined(), err
+	}
+	return val, nil
 }
 
 // finishOuter turns a budget overrun of an outermost entry that does not
@@ -647,6 +696,11 @@ func (rt *Runtime) Get(v Value, key string) (res Value, err error) {
 	}
 	rt.beginAlloc()
 	r := rt.realm
+	defer func() {
+		if err != nil {
+			res = engine.Undefined()
+		}
+	}()
 	defer rt.guard(&err, r.CallState(), len(rt.argStack))
 	r.HoldJobs()
 	res, err = r.GetV(v, r.KeyFromGoString(key))

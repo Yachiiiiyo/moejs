@@ -37,6 +37,10 @@ const (
 // exception a queueMicrotask callback threw). A function or generator of
 // another runtime is ErrForeign and settles nothing.
 func (rt *Runtime) NewPromise() (p Value, resolve, reject func(v Value) error) {
+	if rt.realm.CallDepth() == 0 {
+		saved := rt.realm.PauseAllocBudget()
+		defer rt.realm.ResumeAllocBudget(saved)
+	}
 	o, res, rej := rt.realm.NewPromiseWithResolvers()
 	return engine.ObjectValue(o), rt.settler(res), rt.settler(rej)
 }
@@ -44,12 +48,17 @@ func (rt *Runtime) NewPromise() (p Value, resolve, reject func(v Value) error) {
 // settler calls the resolving function fn with the value it is given.
 func (rt *Runtime) settler(fn *Object) func(v Value) error {
 	return func(v Value) (err error) {
+		rt.beginAlloc()
 		r := rt.realm
+		base := len(rt.argStack)
+		defer rt.guard(&err, r.CallState(), base)
+		if err := r.CheckInterrupt(); err != nil {
+			r.HoldJobs()
+			return r.ReleaseJobs(err)
+		}
 		if r.IsForeign(v) {
 			return ErrForeign
 		}
-		base := len(rt.argStack)
-		defer rt.guard(&err, r.CallState(), base)
 		rt.argStack = append(rt.argStack, v)
 		top := len(rt.argStack)
 		_, err = r.CallObject(fn, engine.Undefined(), rt.argStack[base:top:top])

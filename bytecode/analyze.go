@@ -2,22 +2,29 @@ package bytecode
 
 import "slices"
 
-// Analysis is the static summary of a compiled *Function tree produced by
-// Analyze. It is computed purely from bytecode without executing any code.
+// Analysis is the static summary of a compiled *Function tree (or linked
+// module graph) produced by Analyze or AnalyzeAll. It is computed purely from
+// bytecode without executing any code.
+//
+// Note: UsesEval and UsesFunctionCtor are static heuristics for direct
+// eval(...) calls (CallEval) and bare global "eval"/"Function" references.
+// They do not detect dynamic indirections such as globalThis.eval,
+// globalThis["Function"], or (() => {}).constructor, and are not a substitute
+// for runtime enforcement via Options.DisableDynamicCode.
 type Analysis struct {
 	Exports           []string // sorted exported names (module only)
 	Imports           []string // requested module specifiers (module only, source order)
-	Globals           []string // sorted deduplicated unbound global names referenced across all functions
+	Globals           []string // sorted deduplicated global names referenced or declared across all functions
 	GlobalsRead       []string // sorted deduplicated globals read/typeof'd
-	GlobalsWritten    []string // sorted deduplicated globals written/deleted
-	UsesEval          bool     // direct eval (CallEval) or global "eval" reference
-	UsesFunctionCtor  bool     // global "Function" reference
+	GlobalsWritten    []string // sorted deduplicated globals written/initialized/declared/deleted
+	UsesEval          bool     // heuristic: direct eval (CallEval) or bare global "eval" reference
+	UsesFunctionCtor  bool     // heuristic: bare global "Function" reference
 	UsesDynamicImport bool     // import() (ImportCall) present
 	UsesImportMeta    bool     // import.meta (ImportMeta) present
 	UsesAsync         bool     // any async function or top-level await
 	UsesGenerators    bool     // any generator function
-	UsesWith          bool     // any with statement (ToObject/JmpWith/WithGet/WithSet)
-	FunctionCount     int      // total compiled functions including root
+	UsesWith          bool     // any with statement (ToObject)
+	FunctionCount     int      // total compiled functions including root(s)
 	InstructionCount  int      // total decoded instructions across all functions
 	BytecodeWords     int      // total uint32 words across all functions
 	ConstantCount     int      // total constant pool entries
@@ -28,27 +35,42 @@ type Analysis struct {
 }
 
 // Analyze statically inspects f and all nested functions in f.Children,
-// returning security-relevant capabilities, global references, and metrics.
-// It is safe on nil or malformed bytecode (guarding against cycles and
-// out-of-bounds indices).
+// returning global references, static capability heuristics, and complexity
+// metrics. It is safe on nil or malformed bytecode (guarding against cycles
+// and out-of-bounds indices).
+//
+// UsesEval and UsesFunctionCtor are bare-global/direct-eval heuristics and are
+// not a security boundary; enforce runtime restrictions with
+// Options.DisableDynamicCode.
 func Analyze(f *Function) Analysis {
+	return AnalyzeAll(f, nil)
+}
+
+// AnalyzeAll statically inspects entry and every function in all (along with
+// all nested functions in their Children), deduplicating functions by pointer
+// so entry may appear in all without double-counting. Exports and Imports are
+// taken from entry (when non-nil); global references, capability heuristics,
+// and metrics are aggregated across the entire set.
+func AnalyzeAll(entry *Function, all []*Function) Analysis {
 	var out Analysis
-	if f == nil {
+	if entry == nil && len(all) == 0 {
 		return out
 	}
 
-	if m := f.Module; m != nil {
-		if len(m.Exports) > 0 {
-			out.Exports = make([]string, len(m.Exports))
-			for i, e := range m.Exports {
-				out.Exports[i] = e.Name
+	if entry != nil {
+		if m := entry.Module; m != nil {
+			if len(m.Exports) > 0 {
+				out.Exports = make([]string, len(m.Exports))
+				for i, e := range m.Exports {
+					out.Exports[i] = e.Name
+				}
+				slices.Sort(out.Exports)
 			}
-			slices.Sort(out.Exports)
-		}
-		if m.Links != nil && len(m.Links.Requests) > 0 {
-			out.Imports = make([]string, len(m.Links.Requests))
-			for i, req := range m.Links.Requests {
-				out.Imports[i] = req.Specifier
+			if m.Links != nil && len(m.Links.Requests) > 0 {
+				out.Imports = make([]string, len(m.Links.Requests))
+				for i, req := range m.Links.Requests {
+					out.Imports[i] = req.Specifier
+				}
 			}
 		}
 	}
@@ -77,8 +99,19 @@ func Analyze(f *Function) Analysis {
 		return k.Str, true
 	}
 
-	visited := map[*Function]bool{f: true}
-	work := []*Function{f}
+	visited := make(map[*Function]bool, 1+len(all))
+	work := make([]*Function, 0, 1+len(all))
+	pushRoot := func(fn *Function) {
+		if fn != nil && !visited[fn] {
+			visited[fn] = true
+			work = append(work, fn)
+		}
+	}
+	// Push roots in reverse order so pre-order starts with entry, then all[0..].
+	for i := len(all) - 1; i >= 0; i-- {
+		pushRoot(all[i])
+	}
+	pushRoot(entry)
 
 	for len(work) > 0 {
 		fn := work[len(work)-1]
@@ -98,6 +131,22 @@ func Analyze(f *Function) Analysis {
 		}
 		if fn.Generator {
 			out.UsesGenerators = true
+		}
+
+		if fn.Extra != nil && fn.Extra.Globals != nil {
+			g := fn.Extra.Globals
+			for _, name := range g.Lexical {
+				addWrite(name)
+			}
+			for _, name := range g.Function {
+				addWrite(name)
+			}
+			for _, name := range g.Var {
+				addWrite(name)
+			}
+			for _, name := range g.AnnexB {
+				addWrite(name)
+			}
 		}
 
 		for _, k := range fn.Consts {
@@ -134,7 +183,7 @@ func Analyze(f *Function) Analysis {
 						addRead(name)
 					}
 				}
-			case SetGlobal, SetGlobalSloppy, SetGlobalRef:
+			case SetGlobal, SetGlobalSloppy, SetGlobalRef, InitGlobal:
 				if hasExtra {
 					if name, ok := constName(fn, uint32(ExtraLo(x0))); ok {
 						addWrite(name)
@@ -152,7 +201,7 @@ func Analyze(f *Function) Analysis {
 				out.UsesDynamicImport = true
 			case ImportMeta:
 				out.UsesImportMeta = true
-			case ToObject, JmpWith, WithGet, WithSet:
+			case ToObject:
 				out.UsesWith = true
 			case AsyncFunc, AsyncStart, Await:
 				out.UsesAsync = true

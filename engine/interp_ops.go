@@ -110,10 +110,24 @@ func (r *Realm) callSetter(a *Accessor, receiver Value, key PropertyKey, v Value
 	return err
 }
 
+// exoticLen returns the intrinsic `length` of a ClassArray (whose *ArrayData
+// lives inside *objExt) or ClassString wrapper object. Kept out of line so
+// (*Realm).run stays below Go's big-function IR node limit.
+//
+//go:noinline
+func (o *Object) exoticLen() Value {
+	if o.class == ClassArray {
+		return Uint32Value(o.arrayData().length)
+	}
+	return IntValue(o.rawInternal().(*String).Len())
+}
+
 // getNamedSlow is [[Get]] of an interned key on an object with IC fill.
 func (r *Realm) getNamedSlow(o *Object, receiver Value, key PropertyKey, e *ICEntry) (Value, error) {
-	if a := r.accessorIC(e, o); a != nil {
-		return r.callGetter(a, receiver)
+	if !(key == lengthKey && (o.class == ClassArray || o.class == ClassString)) {
+		if a := r.accessorIC(e, o); a != nil {
+			return r.callGetter(a, receiver)
+		}
 	}
 	v, err := o.Get(r, key, receiver)
 	if err != nil {
@@ -150,8 +164,10 @@ func (r *Realm) getPrimitiveProp(v Value, key PropertyKey) (Value, error) {
 // setNamedSlow is strict [[Set]] of an interned key with IC fill for own
 // writable data properties and for setters, own or inherited.
 func (r *Realm) setNamedSlow(o *Object, key PropertyKey, v Value, e *ICEntry) error {
-	if a := r.accessorIC(e, o); a != nil {
-		return r.callSetter(a, ObjectValue(o), key, v)
+	if !(key == lengthKey && (o.class == ClassArray || o.class == ClassString)) {
+		if a := r.accessorIC(e, o); a != nil {
+			return r.callSetter(a, ObjectValue(o), key, v)
+		}
 	}
 	if err := o.SetProp(r, key, v); err != nil {
 		return err
@@ -732,13 +748,20 @@ func (r *Realm) forInInit(v Value) (keys, obj Value, err error) {
 
 // forInNext yields the next key that is still a property of obj.
 func forInNext(keys, idx *Value, obj Value) (Value, bool) {
-	if !obj.IsObject() {
+	if !obj.IsObject() || !keys.IsObject() {
 		return Undefined(), false
 	}
 	arr := keys.AsObject()
+	if arr.class != ClassArray {
+		return Undefined(), false
+	}
 	o := obj.AsObject()
 	list := arr.arrayData().elements
-	for i := int(idx.AsNumber()); i < len(list); i++ {
+	i := int(idx.AsNumber())
+	if i < 0 {
+		return Undefined(), false
+	}
+	for ; i < len(list); i++ {
 		k := list[i]
 		*idx = IntValue(i + 1)
 		// Keys deleted during iteration are skipped.

@@ -362,9 +362,20 @@ func (r *Realm) ToGo(v Value) any {
 // property (a throwing getter, or an interrupt observed while one runs) and
 // returns it instead of a partial result.
 func (r *Realm) ToGoStrict(v Value) (any, error) {
+	if r.hasOverrun() {
+		if r.lazy.allocOverrun != nil {
+			return nil, &InterruptedError{Value: r.lazy.allocOverrun}
+		}
+		return nil, &InterruptedError{Value: r.lazy.stepOverrun}
+	}
 	r.resetResult()
 	st := toGoState{strict: true}
 	return r.toGo(v, &st)
+}
+
+func isInterrupted(err error) bool {
+	_, ok := err.(*InterruptedError)
+	return ok
 }
 
 // toGoState is the scratch of one export: the containers exported so far
@@ -374,6 +385,7 @@ func (r *Realm) ToGoStrict(v Value) (any, error) {
 type toGoState struct {
 	strict bool
 	depth  int // containers being exported (MaxToGoDepth)
+	work   int64
 	n      int
 	objs   [8]*Object
 	outs   [8]any
@@ -406,6 +418,12 @@ func (st *toGoState) add(o *Object, out any) {
 }
 
 func (r *Realm) toGo(v Value, st *toGoState) (any, error) {
+	st.work++
+	if st.work&(interruptStride-1) == 0 {
+		if err := r.checkWork(1); err != nil {
+			return nil, err
+		}
+	}
 	if err := r.chargeResultNodes(1); err != nil {
 		return nil, err
 	}
@@ -542,7 +560,7 @@ func (r *Realm) toGoContainer(o *Object, v Value, st *toGoState) (any, error) {
 		for i := range n {
 			ev, err := o.GetIndex(r, uint32(i))
 			if err != nil {
-				if st.strict {
+				if st.strict || isInterrupted(err) {
 					return nil, err
 				}
 				ev = Undefined()
@@ -567,6 +585,9 @@ func (r *Realm) toGoContainer(o *Object, v Value, st *toGoState) (any, error) {
 		props := shape.Props()
 		n := 0
 		for i := range props {
+			if err := interruptEvery(r, int64(i)); err != nil {
+				return nil, err
+			}
 			if props[i].attrs&attrEnumerable != 0 && props[i].key.IsString() {
 				n++
 			}
@@ -590,7 +611,7 @@ func (r *Realm) toGoContainer(o *Object, v Value, st *toGoState) (any, error) {
 			} else {
 				var err error
 				if ev, err = o.Get(r, p.key, v); err != nil {
-					if st.strict {
+					if st.strict || isInterrupted(err) {
 						return nil, err
 					}
 					ev = Undefined()
@@ -613,7 +634,7 @@ func (r *Realm) toGoContainer(o *Object, v Value, st *toGoState) (any, error) {
 	}
 	keys, err := r.enumerableOwnKeys(o) // bounds a typed array's
 	if err != nil {
-		if st.strict {
+		if st.strict || isInterrupted(err) {
 			return nil, err
 		}
 		return nil, nil
@@ -629,7 +650,7 @@ func (r *Realm) toGoContainer(o *Object, v Value, st *toGoState) (any, error) {
 	for _, k := range keys {
 		ev, err := o.Get(r, k, v)
 		if err != nil {
-			if st.strict {
+			if st.strict || isInterrupted(err) {
 				return nil, err
 			}
 			ev = Undefined()
@@ -647,7 +668,12 @@ func (r *Realm) toGoContainer(o *Object, v Value, st *toGoState) (any, error) {
 func (r *Realm) countHostResultNodes(root any) error {
 	stack := []any{root}
 	first := true
+	var work int64
 	for len(stack) > 0 {
+		work++
+		if err := interruptEvery(r, work); err != nil {
+			return err
+		}
 		cur := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
 		if !first {

@@ -18,6 +18,7 @@ import (
 type Module struct {
 	name string
 	code *bytecode.Function
+	ts   bool
 	// graph is the graph of a module Link returned, nil for one Compile
 	// returned.
 	graph *linked
@@ -190,7 +191,7 @@ func Link(entry *Module, resolve Resolver) (*Module, error) {
 	for i, name := range l.exports {
 		l.bindings[i], _ = g.Binding(name)
 	}
-	return &Module{name: entry.name, code: entry.code, graph: l}, nil
+	return &Module{name: entry.name, code: entry.code, ts: entry.ts, graph: l}, nil
 }
 
 // earlyExports returns the module compiled with its exported functions
@@ -200,7 +201,7 @@ func (m *Module) earlyExports() (*bytecode.Function, error) {
 	if code := m.early.Load(); code != nil {
 		return code, nil
 	}
-	mod, err := syntax.ParseModule(m.code.Source.Name, m.code.Source.Src, syntax.Options{EarlyExports: true})
+	mod, err := syntax.ParseModule(m.code.Source.Name, m.code.Source.Src, syntax.Options{EarlyExports: true, TypeScript: m.ts})
 	if err != nil {
 		return nil, syntaxError(err)
 	}

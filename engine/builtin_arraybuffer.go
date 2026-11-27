@@ -289,14 +289,17 @@ func (r *Realm) resizeBytes(data []byte, n, maxLen int) ([]byte, error) {
 const copyBytesChunk = 1 << 20
 
 // copyBytes copies src into dst (CopyDataBlockBytes), honouring the
-// interrupt flag on large lengths.
+// interrupt flag and step budget on large lengths.
 func (r *Realm) copyBytes(dst, src []byte) error {
 	for len(src) > copyBytesChunk && len(dst) > copyBytesChunk {
-		copy(dst, src[:copyBytesChunk])
-		dst, src = dst[copyBytesChunk:], src[copyBytesChunk:]
-		if err := r.CheckInterrupt(); err != nil {
+		if err := r.checkWork(copyBytesChunk / interruptStride); err != nil {
 			return err
 		}
+		copy(dst, src[:copyBytesChunk])
+		dst, src = dst[copyBytesChunk:], src[copyBytesChunk:]
+	}
+	if err := r.checkBulkWork(int64(min(len(dst), len(src)))); err != nil {
+		return err
 	}
 	copy(dst, src)
 	return nil

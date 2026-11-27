@@ -146,7 +146,7 @@ func (js *jsonStringifier) quoteASCII(str string) error {
 					return err
 				}
 			}
-			if err := js.r.CheckInterrupt(); err != nil {
+			if err := js.r.checkWork(1); err != nil {
 				return err
 			}
 		}
@@ -177,8 +177,10 @@ func (js *jsonStringifier) quoteUTF16(u []uint16) error {
 						return err
 					}
 				}
-			}
-			if err := js.r.CheckInterrupt(); err != nil {
+				if err := js.r.checkWork(1); err != nil {
+					return err
+				}
+			} else if err := js.r.CheckInterrupt(); err != nil {
 				return err
 			}
 		}
@@ -238,8 +240,10 @@ func (js *jsonStringifier) quoteUTF8(u []uint16) error {
 						return err
 					}
 				}
-			}
-			if err := js.r.CheckInterrupt(); err != nil {
+				if err := js.r.checkWork(1); err != nil {
+					return err
+				}
+			} else if err := js.r.CheckInterrupt(); err != nil {
 				return err
 			}
 		}

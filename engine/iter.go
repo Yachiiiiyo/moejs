@@ -162,7 +162,7 @@ func (r *Realm) iterStep(it, pos *Value) (Value, bool, error) {
 		if v.IsString() && pos.IsNumber() {
 			s := v.AsString()
 			i := int(pos.AsNumber())
-			if i >= s.Len() {
+			if i < 0 || i >= s.Len() {
 				*it = Undefined()
 				return Undefined(), true, nil
 			}
@@ -175,7 +175,7 @@ func (r *Realm) iterStep(it, pos *Value) (Value, bool, error) {
 	o := v.AsObject()
 	if pos.IsNumber() {
 		i := int(pos.AsNumber())
-		if i >= int(o.arrayData().length) {
+		if i < 0 || i >= int(o.arrayData().length) {
 			*it = Undefined()
 			return Undefined(), true, nil
 		}
@@ -375,7 +375,7 @@ func (r *Realm) iterOp(fd *FunctionData, base int, w uint32, pc int) (int, error
 			return pc, err
 		}
 		if done {
-			return pc + int(int16(w>>16)), nil
+			return r.jumpOff(pc, int(int16(w>>16)))
 		}
 		regs[a+2] = v
 	case bytecode.IterValue, bytecode.IterRest:
@@ -400,7 +400,7 @@ func (r *Realm) iterOp(fd *FunctionData, base int, w uint32, pc int) (int, error
 				return pc, err
 			}
 		}
-		return pc + int(int16(w>>16)), nil
+		return r.jumpOff(pc, int(int16(w>>16)))
 	case bytecode.IterThrow:
 		if !it.IsUndefined() {
 			regs[a] = Undefined()

@@ -28,10 +28,16 @@ type parser struct {
 	prevEnd  int  // end offset of the previously consumed token
 	depth    int  // recursion units in flight (MaxNestingDepth)
 
-	// tsTypeNames records top-level type-only local names declared in a
-	// TypeScript module (type aliases, interfaces, declare statements, and
-	// type-only imports) so local `export { T }` can elide them.
-	tsTypeNames map[string]bool
+	// TypeScript-only state (nil/zero when !ts).
+	// tsTypeNames records top-level pure type-only local names (type aliases,
+	// interfaces, type-only imports); tsAmbientNames records top-level ambient
+	// value declarations (declare var/let/const/function/class/enum/namespace).
+	tsTypeNames    map[string]bool
+	tsAmbientNames map[string]bool
+	tsWrapped      map[Expr]struct{}   // expressions stripped of a TS assertion wrapper
+	tsFailMemo     map[uint64]struct{} // failed speculative (pos, rule, mode) attempts; persisted across backtracks
+	tsTicks        int                 // monotonic step counter for Options.Stop in TS loops
+	depthExceeded  bool                // enter() tripped MaxNestingDepth (checked by tryTS/peekTS)
 
 	// Statement context; saved and reset at every function boundary.
 	funcDepth     int // functions of any kind enclosing the current position
@@ -65,7 +71,11 @@ type label struct {
 func ParseModule(name, src string, opts Options) (*Module, error) {
 	p := newParser(name, src, opts, true)
 	m := &Module{}
-	if err := p.run(func() { m.Program = p.parseProgram(); m.tsTypeNames = p.tsTypeNames }); err != nil {
+	if err := p.run(func() {
+		m.Program = p.parseProgram()
+		m.tsTypeNames = p.tsTypeNames
+		m.tsAmbientNames = p.tsAmbientNames
+	}); err != nil {
 		return nil, err
 	}
 	if err := resolveModule(m, opts); err != nil {
@@ -122,6 +132,7 @@ func (p *parser) run(f func()) (err error) {
 func (p *parser) enter() {
 	p.depth++
 	if p.depth > MaxNestingDepth {
+		p.depthExceeded = true
 		p.fail(p.start, "Nesting too deep (the parser allows "+strconv.Itoa(MaxNestingDepth)+" levels)")
 	}
 }

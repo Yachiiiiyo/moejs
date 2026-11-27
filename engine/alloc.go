@@ -114,19 +114,21 @@ func (r *Realm) chargeSlow(n int64) error {
 	if l := r.lazy; l != nil {
 		if l.allocOverrun != nil {
 			if r.interruptFlag.Load() == 0 {
-				r.Interrupt(l.allocOverrun)
+				l.overrunSeq = r.InterruptStamped(l.allocOverrun)
 			}
-			return r.CheckInterrupt()
+			return &InterruptedError{Value: l.allocOverrun}
 		}
 		if l.stepOverrun != nil {
 			if r.interruptFlag.Load() == 0 {
-				r.Interrupt(l.stepOverrun)
+				l.overrunSeq = r.InterruptStamped(l.stepOverrun)
 			}
-			return r.CheckInterrupt()
+			return &InterruptedError{Value: l.stepOverrun}
 		}
 	}
 	if r.interruptFlag.Load() != 0 {
-		return r.CheckInterrupt()
+		if err := r.CheckInterrupt(); err != nil {
+			return err
+		}
 	}
 	used := r.allocUsed
 	sum := used + n
@@ -145,8 +147,8 @@ func (r *Realm) chargeSlow(n int64) error {
 	if r.interp.nframes > 0 {
 		lim.Stack = r.captureAllocStack()
 	}
-	r.Interrupt(lim)
-	return r.CheckInterrupt()
+	lz.overrunSeq = r.InterruptStamped(lim)
+	return &InterruptedError{Value: lim}
 }
 
 // allocStackLimit bounds the frames captured in an AllocLimitError so
@@ -222,28 +224,65 @@ func (r *Realm) takeOverrun(err error) error {
 	}
 	if lim := l.allocOverrun; lim != nil {
 		l.allocOverrun = nil
+		l.overrunSeq = 0
 		r.ClearInterrupt()
 		return &InterruptedError{Value: lim}
 	}
 	if lim := l.stepOverrun; lim != nil {
 		l.stepOverrun = nil
+		l.overrunSeq = 0
 		r.ClearInterrupt()
 		return &InterruptedError{Value: lim}
 	}
 	return err
 }
 
+// clearOverrun discards any active allocation or step budget overrun and clears
+// its stamped interrupt without disturbing a newer host interrupt.
+func (r *Realm) clearOverrun() {
+	l := r.lazy
+	if l == nil {
+		return
+	}
+	if l.allocOverrun != nil || l.stepOverrun != nil {
+		l.allocOverrun = nil
+		l.stepOverrun = nil
+		seq := l.overrunSeq
+		l.overrunSeq = 0
+		r.ClearInterruptSeq(seq)
+	}
+}
+
+// PauseAllocBudget temporarily disables allocation charging without zeroing
+// AllocatedBytes and returns the saved budget for ResumeAllocBudget.
+func (r *Realm) PauseAllocBudget() int64 {
+	saved := r.allocMax
+	r.allocMax = 0
+	return saved
+}
+
+// ResumeAllocBudget restores an allocation budget saved by PauseAllocBudget.
+func (r *Realm) ResumeAllocBudget(saved int64) {
+	r.allocMax = saved
+}
+
 // SetAllocBudget installs n as the allocation budget and zeroes the counter.
 // A negative n means no budget. Runtime.Call, Load and RunScript do this at
-// entry; a host that drives the realm directly can too.
+// entry; a host that drives the realm directly can too. If an unconsumed alloc
+// overrun is discarded, its stamped interrupt is also cleared.
 func (r *Realm) SetAllocBudget(n int64) {
 	if n < 0 {
 		n = 0
 	}
 	r.allocMax = n
 	r.allocUsed = 0
-	if r.lazy != nil {
-		r.lazy.allocOverrun = nil
+	if l := r.lazy; l != nil && l.allocOverrun != nil {
+		l.allocOverrun = nil
+		if l.stepOverrun == nil {
+			seq := l.overrunSeq
+			l.overrunSeq = 0
+			r.ClearInterruptSeq(seq)
+		}
 	}
 }
 

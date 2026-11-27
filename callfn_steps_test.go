@@ -1,6 +1,7 @@
 package moejs_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -609,4 +610,509 @@ func TestMaxStepsPrecedenceClearInterruptAndRace(t *testing.T) {
 	_, err = rt.RunScript(loopScript)
 	close(stop)
 	require.ErrorAs(t, err, &ie)
+}
+
+
+func TestP3P0_1_NativeBoundMicrotaskLoopMaxSteps(t *testing.T) {
+	rt := moejs.NewRuntime(moejs.Options{MaxSteps: 10})
+	s, err := moejs.CompileScript("microtask_bound_loop.js", `
+		const p = {};
+		const r = Promise.resolve(p);
+		p.then = r.then.bind(r);
+		Promise.resolve(p);
+	`)
+	require.NoError(t, err)
+	_, err = rt.RunScript(s)
+	require.ErrorIs(t, err, moejs.ErrStepLimit)
+	assert.False(t, rt.Realm().Interrupted())
+}
+
+func TestP3P0_2_CallFunctionForeignBoundAndNativeData(t *testing.T) {
+	mod, err := moejs.Compile("foreign_p3.js", `
+export function f(o) { return o ? o.x + o.y : 42; }
+export function* g() { yield 1; yield 2; }
+export const gen = g();
+export const callBound = Function.prototype.call.bind(f);
+export const reflectBound = Reflect.apply.bind(null, f, null, [{ x: 1, y: 2 }]);
+export const genNextBound = gen.next.bind(gen);
+const wr = Promise.withResolvers();
+wr.promise.then(f);
+export const resolveFn = wr.resolve;
+export const rejectFn = wr.reject;
+export const mathBound = Math.max.bind(null, { valueOf() { return f({ x: 3, y: 4 }); } });
+export function warm() { return f({ x: 1, y: 2 }) + f({ x: 3, y: 4 }); }
+`)
+	require.NoError(t, err)
+	rt1 := moejs.NewRuntime(moejs.Options{})
+	rt2 := moejs.NewRuntime(moejs.Options{})
+	require.NoError(t, rt1.Load(mod))
+	require.NoError(t, rt2.Load(mod))
+
+	// Warm ICs in rt2 so executing rt2 bytecode in rt1 would otherwise OOB panic.
+	_, err = rt2.Call(mustHook(t, mod, "warm"))
+	require.NoError(t, err)
+
+	ownFn, _ := rt1.Export("f")
+	for _, name := range []string{"callBound", "reflectBound", "genNextBound", "resolveFn", "rejectFn", "mathBound"} {
+		foreign, ok := rt2.Export(name)
+		require.True(t, ok, name)
+
+		v, err := rt1.CallFunction(foreign, moejs.Undefined())
+		assert.ErrorIs(t, err, moejs.ErrForeign, "fn=%s", name)
+		assert.True(t, v.IsUndefined())
+
+		v, err = rt1.CallFunction(ownFn, foreign)
+		assert.ErrorIs(t, err, moejs.ErrForeign, "thisArg=%s", name)
+		assert.True(t, v.IsUndefined())
+
+		v, err = rt1.CallFunction(ownFn, moejs.Undefined(), foreign)
+		assert.ErrorIs(t, err, moejs.ErrForeign, "arg=%s", name)
+		assert.True(t, v.IsUndefined())
+	}
+}
+
+func TestP3P0_3_ArraySortToSortedConcatAndDenseFastPathsMaxSteps(t *testing.T) {
+	t.Run("concat + toSorted(Number) hits MaxSteps", func(t *testing.T) {
+		rt := moejs.NewRuntime(moejs.Options{MaxSteps: 5})
+		var b strings.Builder
+		b.WriteString("let a = [3, 1, 2, 0];\n")
+		for range 16 {
+			b.WriteString("a = a.concat(a);\n")
+		}
+		b.WriteString("a.toSorted(Number);\n")
+		s, err := moejs.CompileScript("tosorted_dos.js", b.String())
+		require.NoError(t, err)
+		_, err = rt.RunScript(s)
+		require.ErrorIs(t, err, moejs.ErrStepLimit)
+		assert.False(t, rt.Realm().Interrupted())
+	})
+
+	t.Run("sort(Number) on large dense array hits MaxSteps", func(t *testing.T) {
+		rt := moejs.NewRuntime(moejs.Options{})
+		setup, err := moejs.CompileScript("setup.js", `
+			var big = new Array(65536);
+			for (let i = 0; i < big.length; i++) big[i] = 65536 - i;
+		`)
+		require.NoError(t, err)
+		_, err = rt.RunScript(setup)
+		require.NoError(t, err)
+
+		rt.SetMaxSteps(10)
+		sortS, err := moejs.CompileScript("sort_num.js", `big.sort(Number)`)
+		require.NoError(t, err)
+		_, err = rt.RunScript(sortS)
+		require.ErrorIs(t, err, moejs.ErrStepLimit)
+		assert.False(t, rt.Realm().Interrupted())
+
+		// Also verify RunContext cancels toSorted(Number) promptly mid-sort.
+		rt.SetMaxSteps(0)
+		toSortedS, err := moejs.CompileScript("tosorted_ctx.js", `
+			let huge = big.concat(big).concat(big).concat(big);
+			huge = huge.concat(huge);
+			huge.toSorted(Number);
+		`)
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
+		defer cancel()
+		err = rt.RunContext(ctx, func(rt *moejs.Runtime) error {
+			_, err := rt.RunScript(toSortedS)
+			return err
+		})
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	})
+
+	t.Run("dense array fast paths obey MaxSteps", func(t *testing.T) {
+		cases := []struct {
+			name string
+			expr string
+		}{
+			{"concat", `a.concat(a)`},
+			{"toSorted", `a.toSorted(Number)`},
+			{"toReversed", `a.toReversed()`},
+			{"toSpliced", `a.toSpliced(0, 0, 9)`},
+			{"with", `a.with(0, 9)`},
+			{"reverse", `a.reverse()`},
+			{"fill", `a.fill(7)`},
+			{"slice", `a.slice(0)`},
+			{"splice", `a.splice(0, 1)`},
+			{"shift", `a.shift()`},
+			{"unshift", `a.unshift(1)`},
+			{"copyWithin", `a.copyWithin(1, 0)`},
+			{"join", `a.join(",")`},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				rt := moejs.NewRuntime(moejs.Options{})
+				setup, err := moejs.CompileScript("arr_setup.js", `var a = new Array(50000); for (let i = 0; i < 50000; i++) a[i] = i;`)
+				require.NoError(t, err)
+				_, err = rt.RunScript(setup)
+				require.NoError(t, err)
+
+				rt.SetMaxSteps(5)
+				s, err := moejs.CompileScript("arr_op.js", tc.expr)
+				require.NoError(t, err)
+				_, err = rt.RunScript(s)
+				require.ErrorIs(t, err, moejs.ErrStepLimit)
+				assert.False(t, rt.Realm().Interrupted())
+			})
+		}
+	})
+}
+
+func TestP3P1_3_PanicAfterOverrunAndHostAllocOutsideCallNoWedge(t *testing.T) {
+	t.Run("Go panic after step overrun does not wedge runtime", func(t *testing.T) {
+		rt := moejs.NewRuntime(moejs.Options{MaxSteps: 10})
+		loopS, err := moejs.CompileScript("loop.js", `while (true) {}`)
+		require.NoError(t, err)
+		require.NoError(t, rt.SetGlobal("boom", moejs.NativeFunc(func(*moejs.Realm, moejs.Value, []moejs.Value) (moejs.Value, error) {
+			_, _ = rt.RunScript(loopS)
+			panic("after-step-overrun")
+		})))
+		callBoom, err := moejs.CompileScript("call_boom.js", `boom()`)
+		require.NoError(t, err)
+		res, err := rt.RunScript(callBoom)
+		var internalErr *moejs.InternalError
+		require.ErrorAs(t, err, &internalErr)
+		assert.Equal(t, "after-step-overrun", internalErr.Value)
+		assert.True(t, res.IsUndefined())
+		assert.False(t, rt.Realm().Interrupted())
+
+		okS, err := moejs.CompileScript("ok.js", `1 + 2`)
+		require.NoError(t, err)
+		res, err = rt.RunScript(okS)
+		require.NoError(t, err)
+		assert.Equal(t, float64(3), res.AsNumber())
+	})
+
+	t.Run("Go panic after alloc overrun does not wedge runtime", func(t *testing.T) {
+		rt := moejs.NewRuntime(moejs.Options{MaxAllocBytes: 64 << 10})
+		allocS, err := moejs.CompileScript("alloc.js", `new ArrayBuffer(1 << 20)`)
+		require.NoError(t, err)
+		require.NoError(t, rt.SetGlobal("boomAlloc", moejs.NativeFunc(func(*moejs.Realm, moejs.Value, []moejs.Value) (moejs.Value, error) {
+			_, _ = rt.RunScript(allocS)
+			panic("after-alloc-overrun")
+		})))
+		callBoom, err := moejs.CompileScript("call_boom_alloc.js", `boomAlloc()`)
+		require.NoError(t, err)
+		_, err = rt.RunScript(callBoom)
+		var internalErr *moejs.InternalError
+		require.ErrorAs(t, err, &internalErr)
+		assert.False(t, rt.Realm().Interrupted())
+
+		okS, err := moejs.CompileScript("ok.js", `2 + 3`)
+		require.NoError(t, err)
+		res, err := rt.RunScript(okS)
+		require.NoError(t, err)
+		assert.Equal(t, float64(5), res.AsNumber())
+	})
+
+	t.Run("NewPromise and Function at CallDepth==0 do not wedge runtime", func(t *testing.T) {
+		rt := moejs.NewRuntime(moejs.Options{MaxAllocBytes: 1800})
+		oneS, err := moejs.CompileScript("one.js", `1`)
+		require.NoError(t, err)
+		_, err = rt.RunScript(oneS)
+		require.NoError(t, err)
+
+		// Call NewPromise and Function multiple times outside any Call.
+		for range 10 {
+			_, _, _ = rt.NewPromise()
+			_ = rt.Function("f", 1, func(*moejs.Realm, moejs.Value, []moejs.Value) (moejs.Value, error) {
+				return moejs.Undefined(), nil
+			})
+		}
+		assert.False(t, rt.Realm().Interrupted())
+
+		// Next RunScript still succeeds cleanly.
+		v, err := rt.RunScript(oneS)
+		require.NoError(t, err)
+		assert.Equal(t, float64(1), v.AsNumber())
+	})
+}
+
+func TestP3P1_4_NewPromiseSettlersBudgetsAndInterrupt(t *testing.T) {
+	mod, err := moejs.Compile("promise_settler.js", `
+export function attachSpin(p, n) {
+  return p.then(() => {
+    let s = 0;
+    for (let i = 0; i < n; i++) s += i;
+    return s;
+  });
+}
+export function burn(n) {
+  let s = 0;
+  for (let i = 0; i < n; i++) s += i;
+  return s;
+}
+`)
+	require.NoError(t, err)
+
+	// 1. SetMaxSteps updated after Call(attach) applies on resolve() outside Call.
+	rt := moejs.NewRuntime(moejs.Options{})
+	require.NoError(t, rt.Load(mod))
+	p, resolve, _ := rt.NewPromise()
+	_, err = rt.Call(mustHook(t, mod, "attachSpin"), p, moejs.Int(1000))
+	require.NoError(t, err)
+	rt.SetMaxSteps(20)
+	err = resolve(moejs.Int(1))
+	require.ErrorIs(t, err, moejs.ErrStepLimit)
+	assert.False(t, rt.Realm().Interrupted())
+
+	// 2. Prior Call using 45 of 50 steps does NOT starve resolve()'s 10-step reaction.
+	rt2 := moejs.NewRuntime(moejs.Options{MaxSteps: 50})
+	require.NoError(t, rt2.Load(mod))
+	p2, resolve2, _ := rt2.NewPromise()
+	_, err = rt2.Call(mustHook(t, mod, "attachSpin"), p2, moejs.Int(10))
+	require.NoError(t, err)
+	_, err = rt2.Call(mustHook(t, mod, "burn"), moejs.Int(45))
+	require.NoError(t, err)
+	require.NoError(t, resolve2(moejs.Int(1)))
+
+	// 3. Pending Interrupt stops resolve() / reject() and leaves promise pending.
+	rt3 := moejs.NewRuntime(moejs.Options{})
+	p3, resolve3, reject3 := rt3.NewPromise()
+	rt3.Interrupt("stop-settle")
+	err = resolve3(moejs.Int(99))
+	var ie *moejs.InterruptedError
+	require.ErrorAs(t, err, &ie)
+	assert.Equal(t, "stop-settle", ie.Value)
+	state, _, ok := moejs.PromiseResult(p3)
+	require.True(t, ok)
+	assert.Equal(t, moejs.PromisePending, state)
+
+	err = reject3(moejs.Int(99))
+	require.ErrorAs(t, err, &ie)
+	state, _, ok = moejs.PromiseResult(p3)
+	require.True(t, ok)
+	assert.Equal(t, moejs.PromisePending, state)
+}
+
+func TestP3P1_5_PromiseRejectionTrackerPreservesBudgetsMidDrain(t *testing.T) {
+	rt := moejs.NewRuntime(moejs.Options{MaxSteps: 50})
+	var seenDepth int
+	rt.SetPromiseRejectionTracker(func(p moejs.Value, op moejs.PromiseRejectionOperation) {
+		if op == moejs.PromiseRejectionReject {
+			seenDepth = rt.Realm().CallDepth()
+			// Re-entrant host call during drain must NOT reset MaxSteps!
+			_, _ = rt.Get(p, "tag")
+		}
+	})
+	s, err := moejs.CompileScript("rej_tracker.js", `
+		let n = 0;
+		function step() {
+			n++;
+			Promise.reject(n);
+			if (n < 500) Promise.resolve().then(step);
+		}
+		Promise.resolve().then(step);
+	`)
+	require.NoError(t, err)
+	_, err = rt.RunScript(s)
+	require.ErrorIs(t, err, moejs.ErrStepLimit)
+	assert.Greater(t, seenDepth, 0, "rejection tracker must run at CallDepth() > 0 during endJob")
+	assert.False(t, rt.Realm().Interrupted())
+}
+
+func TestP3P1_6_NativeBuiltinsAndHostAPIsMaxSteps(t *testing.T) {
+	t.Run("JS native bulk builtins obey MaxSteps", func(t *testing.T) {
+		setupSrc := `
+			var bigStr = "a".repeat(60000);
+			var encStr = "%41".repeat(30000);
+			var bigObj = {};
+			for (let i = 0; i < 30000; i++) bigObj["k" + i] = i;
+			var bigJSON = JSON.stringify(bigObj);
+			var bigBuf = new Uint8Array(200000);
+			var bigB64 = "AAAA".repeat(40000);
+			var bigHex = "ab".repeat(60000);
+			var bigProxy = new Proxy(bigObj, {});
+			var te = new TextEncoder();
+			var td = new TextDecoder();
+		`
+		cases := []struct {
+			name string
+			expr string
+		}{
+			{"String.replaceAll", `bigStr.replaceAll("a", "b")`},
+			{"String.split empty", `bigStr.split("")`},
+			{"String.repeat", `"ab".repeat(200000)`},
+			{"encodeURI", `encodeURI(bigStr)`},
+			{"encodeURIComponent", `encodeURIComponent(bigStr)`},
+			{"decodeURI", `decodeURI(encStr)`},
+			{"decodeURIComponent", `decodeURIComponent(encStr)`},
+			{"Object.keys", `Object.keys(bigObj)`},
+			{"Object.values", `Object.values(bigObj)`},
+			{"Object.entries", `Object.entries(bigObj)`},
+			{"Object.assign", `Object.assign({}, bigObj)`},
+			{"Object.assign proxy", `Object.assign({}, bigProxy)`},
+			{"JSON.parse", `JSON.parse(bigJSON)`},
+			{"JSON.stringify", `JSON.stringify(bigObj)`},
+			{"ArrayBuffer.slice", `bigBuf.buffer.slice(0)`},
+			{"TypedArray.set", `new Uint8Array(200000).set(bigBuf)`},
+			{"TypedArray.copyWithin", `bigBuf.copyWithin(1, 0)`},
+			{"TypedArray.fill", `bigBuf.fill(7)`},
+			{"Uint8Array.toBase64", `bigBuf.toBase64()`},
+			{"Uint8Array.toHex", `bigBuf.toHex()`},
+			{"Uint8Array.fromBase64", `Uint8Array.fromBase64(bigB64)`},
+			{"Uint8Array.fromHex", `Uint8Array.fromHex(bigHex)`},
+			{"TextEncoder.encode", `te.encode(bigStr)`},
+			{"TextDecoder.decode", `td.decode(bigBuf)`},
+			{"RegExp.replace /g", `bigStr.replace(/a/g, "b")`},
+			{"RegExp.split", `bigStr.split(/a/)`},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				rt := moejs.NewRuntime(moejs.Options{})
+				setup, err := moejs.CompileScript("setup_bulk.js", setupSrc)
+				require.NoError(t, err)
+				_, err = rt.RunScript(setup)
+				require.NoError(t, err)
+
+				rt.SetMaxSteps(5)
+				s, err := moejs.CompileScript("bulk_op.js", tc.expr)
+				require.NoError(t, err)
+				_, err = rt.RunScript(s)
+				require.ErrorIs(t, err, moejs.ErrStepLimit)
+				assert.False(t, rt.Realm().Interrupted())
+			})
+		}
+	})
+
+	t.Run("Host APIs ParseJSON/AppendJSON/Unmarshal/ToGo/ToGoInto obey MaxSteps", func(t *testing.T) {
+		rt := moejs.NewRuntime(moejs.Options{})
+		s, err := moejs.CompileScript("big_arr.js", `new Array(50000).fill(1)`)
+		require.NoError(t, err)
+		bigArr, err := rt.RunScript(s)
+		require.NoError(t, err)
+		jsonBytes, err := rt.AppendJSON(nil, bigArr)
+		require.NoError(t, err)
+
+		rt.SetMaxSteps(3)
+
+		_, err = rt.ParseJSON(jsonBytes)
+		require.ErrorIs(t, err, moejs.ErrStepLimit)
+		assert.False(t, rt.Realm().Interrupted())
+
+		_, err = rt.AppendJSON(nil, bigArr)
+		require.ErrorIs(t, err, moejs.ErrStepLimit)
+		assert.False(t, rt.Realm().Interrupted())
+
+		var dst1 []int
+		err = rt.Unmarshal(bigArr, &dst1)
+		require.ErrorIs(t, err, moejs.ErrStepLimit)
+		assert.False(t, rt.Realm().Interrupted())
+
+		_, err = rt.ToGo(bigArr)
+		require.ErrorIs(t, err, moejs.ErrStepLimit)
+		assert.False(t, rt.Realm().Interrupted())
+
+		var dst2 []int
+		err = rt.ToGoInto(bigArr, &dst2)
+		require.ErrorIs(t, err, moejs.ErrStepLimit)
+		assert.False(t, rt.Realm().Interrupted())
+	})
+}
+
+func TestP3P2_ThrownValueTypedNilAndCallReturnUndefinedOnError(t *testing.T) {
+	rt := moejs.NewRuntime(moejs.Options{MaxSteps: 5})
+
+	// Typed-nil (*moejs.Exception)(nil) returns Undefined without panic.
+	var typedNil *moejs.Exception
+	assert.True(t, rt.ThrownValue(typedNil).IsUndefined())
+
+	// Call and CallFunction return Undefined() on Go panic and on microtask overrun/throw.
+	mod, err := moejs.Compile("ret_undef.js", `
+export function retThenSpin() {
+  queueMicrotask(() => { while (true) {} });
+  return 42;
+}
+export function retThenThrow() {
+  queueMicrotask(() => { throw new Error("job boom"); });
+  return 42;
+}
+`)
+	require.NoError(t, err)
+	require.NoError(t, rt.Load(mod))
+
+	panicFn := rt.Function("panicFn", 0, func(*moejs.Realm, moejs.Value, []moejs.Value) (moejs.Value, error) {
+		panic("kaboom")
+	})
+	v, err := rt.CallFunction(panicFn, moejs.Undefined())
+	var ie *moejs.InternalError
+	require.ErrorAs(t, err, &ie)
+	assert.True(t, v.IsUndefined(), "CallFunction must return Undefined on panic")
+
+	spinHook := mustHook(t, mod, "retThenSpin")
+	v, err = rt.Call(spinHook)
+	require.ErrorIs(t, err, moejs.ErrStepLimit)
+	assert.True(t, v.IsUndefined(), "Call must return Undefined on microtask step limit")
+
+	spinFn, _ := rt.Export("retThenSpin")
+	v, err = rt.CallFunction(spinFn, moejs.Undefined())
+	require.ErrorIs(t, err, moejs.ErrStepLimit)
+	assert.True(t, v.IsUndefined(), "CallFunction must return Undefined on microtask step limit")
+
+	rt.SetMaxSteps(0)
+	throwHook := mustHook(t, mod, "retThenThrow")
+	v, err = rt.Call(throwHook)
+	require.Error(t, err)
+	assert.True(t, v.IsUndefined(), "Call must return Undefined on microtask throw")
+}
+
+func TestP3_MeasureLiveWithAndCheckLiveLimitWith(t *testing.T) {
+	mod, err := moejs.Compile("live_with.js", `
+export const modBuf = new Uint8Array(6 << 20);
+export function createFilter() {
+  const privateBuf = new Uint8Array(6 << 20);
+  return {
+    privateBuf,
+    sharedRef: modBuf,
+  };
+}
+export function passArg(x, cb) {
+  return cb(x);
+}
+`)
+	require.NoError(t, err)
+	rt := moejs.NewRuntime(moejs.Options{MaxLiveBytes: 10 << 20})
+	require.NoError(t, rt.Load(mod))
+
+	// Create a filter object holding 6 MiB NOT reachable from module env or globals.
+	filter, err := rt.Call(mustHook(t, mod, "createFilter"))
+	require.NoError(t, err)
+
+	// Module alone is ~6 MiB (< 10 MiB limit).
+	modOnly := rt.MeasureLive()
+	assert.GreaterOrEqual(t, modOnly, int64(6<<20))
+	assert.Less(t, modOnly, int64(10<<20))
+	require.NoError(t, rt.CheckLiveLimit())
+
+	// Unified walk with filter captures ~12 MiB (> 10 MiB limit) without double-counting sharedRef!
+	combined := rt.MeasureLiveWith(filter)
+	assert.GreaterOrEqual(t, combined, int64(12<<20))
+	assert.Less(t, combined, int64(14<<20), "sharedRef must be deduplicated in unified walk")
+	assert.Equal(t, combined, rt.Stats().LiveBytes)
+
+	err = rt.CheckLiveLimitWith(filter)
+	require.ErrorIs(t, err, moejs.ErrLiveLimit)
+	var liveErr *moejs.LiveLimitError
+	require.ErrorAs(t, err, &liveErr)
+	assert.Equal(t, int64(10<<20), liveErr.Limit)
+	assert.Equal(t, combined, liveErr.Live)
+	assert.Equal(t, combined, rt.Stats().LiveBytes)
+
+	// Calling MeasureLiveWith / CheckLiveLimitWith mid-Call includes BOTH rt.argStack
+	// and extraRoots, and does NOT mutate rt.argStack.
+	var midLive int64
+	var midErr error
+	inspectCb := rt.Function("inspect", 1, func(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+		midLive = rt.MeasureLiveWith(filter)
+		midErr = rt.CheckLiveLimitWith(filter)
+		return moejs.Arg(args, 0), nil
+	})
+	argBuf, err := rt.FromGo(make([]byte, 3<<20))
+	require.NoError(t, err)
+	ret, err := rt.Call(mustHook(t, mod, "passArg"), argBuf, inspectCb)
+	require.NoError(t, err)
+	assert.Equal(t, argBuf, ret, "rt.argStack must not be corrupted by MeasureLiveWith/CheckLiveLimitWith")
+	assert.GreaterOrEqual(t, midLive, int64(15<<20), "unified mid-call walk must include mod + argStack + extraRoots")
+	require.ErrorIs(t, midErr, moejs.ErrLiveLimit)
 }

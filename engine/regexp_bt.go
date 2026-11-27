@@ -136,6 +136,9 @@ const btPooledStack = 4096
 func (p *btProg) exec(r *Realm, in *btInput, start int, sticky bool) ([]int, error) {
 	m := btMachines.Get().(*btMachine)
 	defer func() {
+		if r.regexps != nil {
+			r.regexps.btBudget = m.budget
+		}
 		m.r = nil
 		if cap(m.stack) > btPooledStack {
 			m.stack = nil
@@ -143,7 +146,11 @@ func (p *btProg) exec(r *Realm, in *btInput, start int, sticky bool) ([]int, err
 		btMachines.Put(m)
 	}()
 	m.r = r
-	m.budget = btCheckInterval
+	if r.regexps != nil && r.regexps.btBudget > 0 {
+		m.budget = r.regexps.btBudget
+	} else {
+		m.budget = btCheckInterval
+	}
 	if cap(m.caps) < p.nslots {
 		m.caps = make([]int, p.nslots)
 	}
@@ -175,6 +182,9 @@ func (p *btProg) exec(r *Realm, in *btInput, start int, sticky bool) ([]int, err
 			return nil, err
 		}
 		if ok {
+			if err := m.tick(max(1, m.end-s)); err != nil {
+				return nil, err
+			}
 			out := make([]int, p.nslots)
 			copy(out, m.caps)
 			out[0], out[1] = s, m.end

@@ -44,6 +44,9 @@ type Exception struct {
 // for Error objects (or the string form of the value), followed by Stack
 // when set.
 func (e *Exception) Error() string {
+	if e == nil {
+		return "<nil>"
+	}
 	s := errorDisplayString(e.Value)
 	if e.Stack != "" {
 		return s + "\n" + e.Stack
@@ -58,7 +61,7 @@ func (e *Exception) String() string { return e.Error() }
 // or inherited, so "TypeError" for a TypeError), else "". It never runs a
 // getter.
 func (e *Exception) Name() string {
-	if !e.Value.IsObject() {
+	if e == nil || !e.Value.IsObject() {
 		return ""
 	}
 	if v, ok := lookupDataNoThrow(e.Value.AsObject(), StringKey(AtomName)); ok && v.IsString() {
@@ -72,6 +75,9 @@ func (e *Exception) Name() string {
 // thrown, else "". undefined and null are "". It never runs a getter or
 // toString.
 func (e *Exception) Message() string {
+	if e == nil {
+		return ""
+	}
 	v := e.Value
 	if v.IsObject() {
 		var ok bool
@@ -92,7 +98,7 @@ func (e *Exception) Message() string {
 // value is the Error built for it (see hostErrorValue), so errors.Is and
 // errors.As see through a throw that JavaScript did not replace.
 func (e *Exception) Unwrap() error {
-	if !e.Value.IsObject() {
+	if e == nil || !e.Value.IsObject() {
 		return nil
 	}
 	if ed := e.Value.AsObject().ErrorData(); ed != nil {

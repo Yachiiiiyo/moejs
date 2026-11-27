@@ -131,7 +131,7 @@ func (r *Realm) sloppyOp(fd *FunctionData, base int, w uint32, pc int) (int, err
 		if err != nil || !has {
 			return pc + 1, err
 		}
-		return pc + int(int16(w>>16)), nil
+		return r.jumpOff(pc, int(int16(w>>16)))
 	case bytecode.WithGet:
 		x := code.Code[pc]
 		v, err := r.withGet(regs[b].AsObject(), keys[uint16(x)], x>>16 != 0)
@@ -480,11 +480,13 @@ func (r *Realm) setVSloppy(t Value, key PropertyKey, v Value) error {
 
 // setNamedSloppy is setNamedSlow ignoring a rejected assignment.
 func (r *Realm) setNamedSloppy(o *Object, key PropertyKey, v Value, e *ICEntry) error {
-	if a := r.accessorIC(e, o); a != nil {
-		if a.Set == nil {
-			return nil
+	if !(key == lengthKey && (o.class == ClassArray || o.class == ClassString)) {
+		if a := r.accessorIC(e, o); a != nil {
+			if a.Set == nil {
+				return nil
+			}
+			return r.callSetter(a, ObjectValue(o), key, v)
 		}
-		return r.callSetter(a, ObjectValue(o), key, v)
 	}
 	ok, err := o.Set(r, key, v, ObjectValue(o))
 	if err != nil || !ok {

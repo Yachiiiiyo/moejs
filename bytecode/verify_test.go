@@ -61,14 +61,45 @@ func TestVerifyAllOpcodesHandled(t *testing.T) {
 					{Name: "child", Code: []uint32{bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0)}},
 				},
 				Extra: &bytecode.Extra{
-					Evals: []*bytecode.EvalScope{{Strict: true}},
+					Evals: []*bytecode.EvalScope{{Var: -1, This: -1, Fields: -1, Strict: true}},
 				},
 			}
 
 			var words []uint32
-			// Ensure PopEnv has a preceding PushEnv so envDepth does not underflow.
-			if op == bytecode.PopEnv {
+			// Ensure PopEnv and CopyEnv have a preceding PushEnv so envDepth > 0.
+			switch op {
+			case bytecode.PopEnv, bytecode.CopyEnv:
 				words = append(words, bytecode.EncodeABx(bytecode.PushEnv, 0, 1))
+			case bytecode.GetEnv, bytecode.SetEnv, bytecode.GetEnvChk:
+				// Provide an own env (depth 1) + pushed env (depth 0) with 3 slots each.
+				fn.CaptureLayout = bytecode.CaptureLayout{bytecode.NoRegister, bytecode.NoRegister, bytecode.NoRegister}
+				words = append(words, bytecode.EncodeABx(bytecode.PushEnv, 0, 3))
+			case bytecode.GetEnvW, bytecode.SetEnvW, bytecode.GetEnvChkW:
+				// Provide an own env (depth 1) with 301 slots + pushed env (depth 0).
+				layout := make(bytecode.CaptureLayout, 301)
+				for i := range layout {
+					layout[i] = bytecode.NoRegister
+				}
+				fn.CaptureLayout = layout
+				words = append(words, bytecode.EncodeABx(bytecode.PushEnv, 0, 1))
+			case bytecode.GetImport, bytecode.GetImportW:
+				// GetImport* requires a KindModule root env with a non-namespace import slot.
+				layout := make(bytecode.CaptureLayout, 301)
+				for i := range layout {
+					layout[i] = bytecode.NoRegister
+				}
+				fn.Kind = bytecode.KindModule
+				fn.CaptureLayout = layout
+				fn.Module = &bytecode.Module{
+					BodyPC: 0,
+					Links: &bytecode.Links{
+						Requests: []bytecode.Request{{Specifier: "./dep.js"}},
+						Imports: []bytecode.Import{
+							{Request: 0, Name: "a", Slot: 0},
+							{Request: 0, Name: "b", Slot: 300},
+						},
+					},
+				}
 			}
 
 			switch op {
@@ -101,11 +132,15 @@ func TestVerifyAllOpcodesHandled(t *testing.T) {
 				words = append(words, bytecode.EncodeABC(op, 0, 1, 0), bytecode.ExtraArg(0, 1))
 			case bytecode.InitGlobal, bytecode.WithGet, bytecode.WithSet:
 				words = append(words, bytecode.EncodeABC(op, 0, 1, 0), bytecode.ExtraArg(0, 1))
-			case bytecode.GetEnvChk, bytecode.GetImport, bytecode.CheckTDZ,
+			case bytecode.GetImport:
+				words = append(words, bytecode.EncodeABC(op, 0, 0, 0), 0)
+			case bytecode.GetImportW:
+				words = append(words, bytecode.EncodeABC(op, 0, 0, 0), 300, 0)
+			case bytecode.GetEnvChk, bytecode.CheckTDZ,
 				bytecode.DelProp, bytecode.DelPropSloppy, bytecode.ThrowConstAssign,
 				bytecode.SetGlobalVar, bytecode.DelGlobal:
 				words = append(words, bytecode.EncodeABC(op, 0, 1, 0), 0)
-			case bytecode.GetEnvChkW, bytecode.GetImportW:
+			case bytecode.GetEnvChkW:
 				words = append(words, bytecode.EncodeABC(op, 0, 1, 0), 300, 0)
 			case bytecode.GetEnvW, bytecode.SetEnvW:
 				words = append(words, bytecode.EncodeABC(op, 0, 1, 0), 300)
@@ -668,7 +703,7 @@ func TestVerifyMalformed(t *testing.T) {
 	})
 
 	t.Run("invalid_flags_and_typeofis", func(t *testing.T) {
-		strOnly := []bytecode.Const{{Kind: bytecode.ConstString, Str: "k", IsASCII: true}}
+		strOnly := []bytecode.Const{{Kind: bytecode.ConstString, Str: "k", IsASCII: true, Key: true}}
 		assertVerifyErr(t, &bytecode.Function{
 			NumRegs: 2,
 			Code:    []uint32{bytecode.EncodeABC(bytecode.TypeofIs, 0, 1, 99), bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0)},
@@ -757,8 +792,8 @@ func TestVerifyMalformed(t *testing.T) {
 	t.Run("handlers", func(t *testing.T) {
 		strOnly := []bytecode.Const{{Kind: bytecode.ConstString, Str: "k", IsASCII: true, Key: true}}
 		baseCode := []uint32{
-			bytecode.EncodeABC(bytecode.GetProp, 0, 1, 0), // pc=0
-			bytecode.ExtraArg(0, 0),                       // pc=1 (extra)
+			bytecode.EncodeABC(bytecode.GetProp, 0, 1, 0),  // pc=0
+			bytecode.ExtraArg(0, 0),                        // pc=1 (extra)
 			bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0), // pc=2
 		}
 		makeFn := func(h bytecode.Handler) *bytecode.Function {
@@ -803,8 +838,8 @@ func TestVerifyMalformed(t *testing.T) {
 	t.Run("module_metadata", func(t *testing.T) {
 		strOnly := []bytecode.Const{{Kind: bytecode.ConstString, Str: "k", IsASCII: true, Key: true}}
 		code := []uint32{
-			bytecode.EncodeABC(bytecode.GetProp, 0, 1, 0), // pc=0
-			bytecode.ExtraArg(0, 0),                       // pc=1 (extra)
+			bytecode.EncodeABC(bytecode.GetProp, 0, 1, 0),  // pc=0
+			bytecode.ExtraArg(0, 0),                        // pc=1 (extra)
 			bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0), // pc=2
 		}
 		makeMod := func(m *bytecode.Module) *bytecode.Function {
@@ -814,22 +849,26 @@ func TestVerifyMalformed(t *testing.T) {
 				ICCount:       1,
 				Consts:        strOnly,
 				Code:          code,
-				CaptureLayout: bytecode.CaptureLayout{bytecode.NoRegister},
+				CaptureLayout: bytecode.CaptureLayout{bytecode.NoRegister, bytecode.NoRegister},
 				Module:        m,
 			}
 		}
 		assertVerifyErr(t, makeMod(&bytecode.Module{BodyPC: -1}), "BodyPC -1 out of range")
+		assertVerifyErr(t, makeMod(&bytecode.Module{BodyPC: 3}), "BodyPC 3 out of range")
 		assertVerifyErr(t, makeMod(&bytecode.Module{BodyPC: 4}), "BodyPC 4 out of range")
 		assertVerifyErr(t, makeMod(&bytecode.Module{BodyPC: 1}), "BodyPC 1 is not an instruction boundary")
-		assertVerifyErr(t, makeMod(&bytecode.Module{BodyPC: 0, Exports: []bytecode.Export{{Name: "a", Slot: 1}}}), "Exports[0]")
+		assertVerifyErr(t, makeMod(&bytecode.Module{BodyPC: 2}), "unexpected instruction GetProp in module prologue")
+		assertVerifyErr(t, makeMod(&bytecode.Module{BodyPC: 0, Exports: []bytecode.Export{{Name: "a", Slot: 2}}}), "Exports[0]")
 		assertVerifyErr(t, makeMod(&bytecode.Module{BodyPC: 0, Exports: []bytecode.Export{{Name: "a", Slot: -1}}}), "Exports[0]")
+		assertVerifyErr(t, makeMod(&bytecode.Module{BodyPC: 0, Exports: []bytecode.Export{{Name: "b", Slot: 0}, {Name: "a", Slot: 1}}}), "not strictly sorted")
+		assertVerifyErr(t, makeMod(&bytecode.Module{BodyPC: 0, Exports: []bytecode.Export{{Name: "a", Slot: 0}, {Name: "a", Slot: 1}}}), "not strictly sorted")
 		assertVerifyErr(t, makeMod(&bytecode.Module{
 			BodyPC: 0,
 			Links:  &bytecode.Links{Requests: []bytecode.Request{{Specifier: "./a"}}, Imports: []bytecode.Import{{Request: 1, Slot: 0}}},
 		}), "Imports[0] request")
 		assertVerifyErr(t, makeMod(&bytecode.Module{
 			BodyPC: 0,
-			Links:  &bytecode.Links{Requests: []bytecode.Request{{Specifier: "./a"}}, Imports: []bytecode.Import{{Request: 0, Slot: 1}}},
+			Links:  &bytecode.Links{Requests: []bytecode.Request{{Specifier: "./a"}}, Imports: []bytecode.Import{{Request: 0, Slot: 2}}},
 		}), "Imports[0] slot")
 		assertVerifyErr(t, makeMod(&bytecode.Module{
 			BodyPC: 0,
@@ -839,13 +878,13 @@ func TestVerifyMalformed(t *testing.T) {
 			BodyPC: 0,
 			Links:  &bytecode.Links{Requests: []bytecode.Request{{Specifier: "./a"}}, Stars: []bytecode.Star{{Request: -1}}},
 		}), "Stars[0] request")
-		// Valid BodyPC == len(code) and valid slots pass.
+		// Valid BodyPC < len(code) and valid distinct slots pass.
 		require.NoError(t, bytecode.Verify(makeMod(&bytecode.Module{
-			BodyPC:  3,
+			BodyPC:  0,
 			Exports: []bytecode.Export{{Name: "a", Slot: 0}},
 			Links: &bytecode.Links{
 				Requests:  []bytecode.Request{{Specifier: "./a"}},
-				Imports:   []bytecode.Import{{Request: 0, Slot: 0}},
+				Imports:   []bytecode.Import{{Request: 0, Name: "imp", Slot: 1}},
 				Reexports: []bytecode.Reexport{{Name: "b", Request: 0}},
 				Stars:     []bytecode.Star{{Request: 0}},
 			},
@@ -857,5 +896,741 @@ func TestVerifyMalformed(t *testing.T) {
 		assert.Equal(t, "bytecode: verify foo pc=3 (Add): bad", e1.Error())
 		e2 := &bytecode.VerifyError{Func: "", PC: -1, Message: "bad"}
 		assert.Equal(t, "bytecode: verify <anonymous>: bad", e2.Error())
+	})
+}
+
+func TestVerifyAuditRegressions(t *testing.T) {
+	validRet := []uint32{bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0)}
+	keyConst := func(s string) bytecode.Const {
+		return bytecode.Const{Kind: bytecode.ConstString, Str: s, IsASCII: true, Key: true}
+	}
+
+	// [P0-4] 1-to-1 IC slot ownership (only ResolveGlobal + SetGlobalRef with same const allowed).
+	t.Run("ic_slot_ownership", func(t *testing.T) {
+		consts := []bytecode.Const{
+			keyConst("map"),
+			keyConst("x"),
+			keyConst("undefined"),
+			{Kind: bytecode.ConstTemplate, Cooked: []string{"a"}, Raw: []string{"a"}},
+		}
+		// GetProp + SetProp sharing IC 0
+		assertVerifyErr(t, &bytecode.Function{
+			NumRegs: 2, ICCount: 1, Consts: consts,
+			Code: []uint32{
+				bytecode.EncodeABx(bytecode.NewArray, 0, 0),
+				bytecode.EncodeABC(bytecode.GetProp, 1, 0, 0), bytecode.ExtraArg(0, 0),
+				bytecode.EncodeABC(bytecode.SetProp, 0, 1, 0), bytecode.ExtraArg(1, 0),
+				bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+			},
+		}, "IC slot 0 already owned")
+		// GetProp + GetTemplate sharing IC 0
+		assertVerifyErr(t, &bytecode.Function{
+			NumRegs: 2, ICCount: 1, Consts: consts,
+			Code: []uint32{
+				bytecode.EncodeABC(bytecode.GetProp, 1, 0, 0), bytecode.ExtraArg(0, 0),
+				bytecode.EncodeABC(bytecode.GetTemplate, 1, 0, 0), bytecode.ExtraArg(3, 0),
+				bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+			},
+		}, "IC slot 0 already owned")
+		// GetGlobal + SetGlobal sharing IC 0
+		assertVerifyErr(t, &bytecode.Function{
+			NumRegs: 2, ICCount: 1, Consts: consts,
+			Code: []uint32{
+				bytecode.EncodeABC(bytecode.GetGlobal, 0, 0, 0), bytecode.ExtraArg(2, 0),
+				bytecode.EncodeABC(bytecode.SetGlobal, 1, 0, 0), bytecode.ExtraArg(1, 0),
+				bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+			},
+		}, "IC slot 0 already owned")
+		// DefineField + GetProp sharing IC 0
+		assertVerifyErr(t, &bytecode.Function{
+			NumRegs: 2, ICCount: 1, Consts: consts,
+			Code: []uint32{
+				bytecode.EncodeABC(bytecode.DefineField, 0, 1, 0), bytecode.ExtraArg(1, 0),
+				bytecode.EncodeABC(bytecode.GetProp, 1, 0, 0), bytecode.ExtraArg(1, 0),
+				bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+			},
+		}, "IC slot 0 already owned")
+		// GetLen + SetPropSloppy sharing IC 0
+		assertVerifyErr(t, &bytecode.Function{
+			NumRegs: 2, ICCount: 1, Consts: consts,
+			Code: []uint32{
+				bytecode.EncodeABC(bytecode.GetLen, 1, 0, 0), bytecode.ExtraArg(0, 0),
+				bytecode.EncodeABC(bytecode.SetPropSloppy, 0, 1, 0), bytecode.ExtraArg(1, 0),
+				bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+			},
+		}, "IC slot 0 already owned")
+		// Duplicate GetProp on same IC 0
+		assertVerifyErr(t, &bytecode.Function{
+			NumRegs: 2, ICCount: 1, Consts: consts,
+			Code: []uint32{
+				bytecode.EncodeABC(bytecode.GetProp, 1, 0, 0), bytecode.ExtraArg(0, 0),
+				bytecode.EncodeABC(bytecode.GetProp, 1, 0, 0), bytecode.ExtraArg(0, 0),
+				bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+			},
+		}, "IC slot 0 already owned")
+		// Valid ResolveGlobal + SetGlobalRef pair on IC 0 with identical const index
+		require.NoError(t, bytecode.Verify(&bytecode.Function{
+			NumRegs: 2, ICCount: 1, Consts: consts,
+			Code: []uint32{
+				bytecode.EncodeABC(bytecode.ResolveGlobal, 0, 0, 0), bytecode.ExtraArg(1, 0),
+				bytecode.EncodeABC(bytecode.SetGlobalRef, 1, 0, 0), bytecode.ExtraArg(1, 0),
+				bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+			},
+		}))
+		// ResolveGlobal + SetGlobalRef with DIFFERENT const index rejected
+		assertVerifyErr(t, &bytecode.Function{
+			NumRegs: 2, ICCount: 1, Consts: consts,
+			Code: []uint32{
+				bytecode.EncodeABC(bytecode.ResolveGlobal, 0, 0, 0), bytecode.ExtraArg(0, 0),
+				bytecode.EncodeABC(bytecode.SetGlobalRef, 1, 0, 0), bytecode.ExtraArg(1, 0),
+				bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+			},
+		}, "IC slot 0 already owned")
+		// Third instruction reusing paired ResolveGlobal + SetGlobalRef IC slot rejected
+		assertVerifyErr(t, &bytecode.Function{
+			NumRegs: 2, ICCount: 1, Consts: consts,
+			Code: []uint32{
+				bytecode.EncodeABC(bytecode.ResolveGlobal, 0, 0, 0), bytecode.ExtraArg(1, 0),
+				bytecode.EncodeABC(bytecode.SetGlobalRef, 1, 0, 0), bytecode.ExtraArg(1, 0),
+				bytecode.EncodeABC(bytecode.SetGlobalRef, 1, 0, 0), bytecode.ExtraArg(1, 0),
+				bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+			},
+		}, "IC slot 0 already owned")
+		// Two ResolveGlobals sharing IC 0 rejected
+		assertVerifyErr(t, &bytecode.Function{
+			NumRegs: 2, ICCount: 1, Consts: consts,
+			Code: []uint32{
+				bytecode.EncodeABC(bytecode.ResolveGlobal, 0, 0, 0), bytecode.ExtraArg(1, 0),
+				bytecode.EncodeABC(bytecode.ResolveGlobal, 1, 0, 0), bytecode.ExtraArg(1, 0),
+				bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+			},
+		}, "IC slot 0 already owned")
+	})
+
+	// [P0-5] Closure env opcodes (GetEnv*, SetEnv*, GetImport*) depth, slot, and import-ref validity.
+	t.Run("closure_env_and_imports", func(t *testing.T) {
+		strName := []bytecode.Const{{Kind: bytecode.ConstString, Str: "x", IsASCII: true}}
+		// Root KindScript with GetEnv depth 1 (only depth 0 exists).
+		assertVerifyErr(t, &bytecode.Function{
+			Kind: bytecode.KindScript, NumRegs: 1,
+			Code: []uint32{
+				bytecode.EncodeABC(bytecode.GetEnv, 0, 1, 0),
+				bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+			},
+		}, "env depth 1 out of range")
+		// Root KindScript with 0-slot env and GetEnv depth 0 slot 5.
+		assertVerifyErr(t, &bytecode.Function{
+			Kind: bytecode.KindScript, NumRegs: 1,
+			Code: []uint32{
+				bytecode.EncodeABC(bytecode.GetEnv, 0, 0, 5),
+				bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+			},
+		}, "env slot 5 out of range")
+		// Root KindNormal with nil CaptureLayout has 0 env levels.
+		assertVerifyErr(t, &bytecode.Function{
+			Kind: bytecode.KindNormal, NumRegs: 1,
+			Code: []uint32{
+				bytecode.EncodeABC(bytecode.SetEnv, 0, 0, 0),
+				bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+			},
+		}, "env depth 0 out of range")
+		// Wide env opcodes OOB slot.
+		assertVerifyErr(t, &bytecode.Function{
+			Kind: bytecode.KindNormal, NumRegs: 1, Consts: strName,
+			CaptureLayout: bytecode.CaptureLayout{bytecode.NoRegister},
+			Code: []uint32{
+				bytecode.EncodeABC(bytecode.GetEnvChkW, 0, 0, 0), 1, 0,
+				bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+			},
+		}, "env slot 1 out of range")
+		assertVerifyErr(t, &bytecode.Function{
+			Kind: bytecode.KindNormal, NumRegs: 1,
+			CaptureLayout: bytecode.CaptureLayout{bytecode.NoRegister},
+			Code: []uint32{
+				bytecode.EncodeABC(bytecode.SetEnvW, 0, 0, 0), 300,
+				bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+			},
+		}, "env slot 300 out of range")
+		// GetImport on non-module KindScript with CaptureLayout rejected.
+		assertVerifyErr(t, &bytecode.Function{
+			Kind: bytecode.KindScript, NumRegs: 1, Consts: strName,
+			CaptureLayout: bytecode.CaptureLayout{bytecode.NoRegister},
+			Code: []uint32{
+				bytecode.EncodeABC(bytecode.GetImport, 0, 0, 0), 0,
+				bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+			},
+		}, "not a non-namespace module import")
+
+		// KindModule with slot 0 = local, slot 1 = non-namespace import, slot 2 = namespace import.
+		makeMod := func(body []uint32, children ...*bytecode.Function) *bytecode.Function {
+			return &bytecode.Function{
+				Kind:          bytecode.KindModule,
+				NumRegs:       2,
+				Consts:        strName,
+				CaptureLayout: bytecode.CaptureLayout{bytecode.NoRegister, bytecode.NoRegister, bytecode.NoRegister},
+				Children:      children,
+				Module: &bytecode.Module{
+					BodyPC:  0,
+					Exports: []bytecode.Export{{Name: "loc", Slot: 0}},
+					Links: &bytecode.Links{
+						Requests: []bytecode.Request{{Specifier: "./dep.js"}},
+						Imports: []bytecode.Import{
+							{Request: 0, Name: "a", Namespace: false, Slot: 1},
+							{Request: 0, Namespace: true, Slot: 2},
+						},
+					},
+				},
+				Code: body,
+			}
+		}
+		// Valid GetImport on slot 1 + valid GetEnv on namespace slot 2 + valid SetEnv on local slot 0.
+		require.NoError(t, bytecode.Verify(makeMod([]uint32{
+			bytecode.EncodeABC(bytecode.GetImport, 0, 0, 1), 0,
+			bytecode.EncodeABC(bytecode.GetEnv, 1, 0, 2),
+			bytecode.EncodeABC(bytecode.SetEnv, 1, 0, 0),
+			bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+		})))
+		// GetImport on local slot 0 rejected.
+		assertVerifyErr(t, makeMod([]uint32{
+			bytecode.EncodeABC(bytecode.GetImport, 0, 0, 0), 0,
+			bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+		}), "not a non-namespace module import")
+		// GetImport on namespace import slot 2 rejected.
+		assertVerifyErr(t, makeMod([]uint32{
+			bytecode.EncodeABC(bytecode.GetImport, 0, 0, 2), 0,
+			bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+		}), "not a non-namespace module import")
+		// GetImportW on namespace import slot 2 rejected.
+		assertVerifyErr(t, makeMod([]uint32{
+			bytecode.EncodeABC(bytecode.GetImportW, 0, 0, 0), 2, 0,
+			bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+		}), "not a non-namespace module import")
+		// SetEnv overwriting non-namespace import slot 1 rejected.
+		assertVerifyErr(t, makeMod([]uint32{
+			bytecode.EncodeABC(bytecode.SetEnv, 0, 0, 1),
+			bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+		}), "cannot overwrite module import slot 1")
+		// GetEnv reading non-namespace import slot 1 directly rejected.
+		assertVerifyErr(t, makeMod([]uint32{
+			bytecode.EncodeABC(bytecode.GetEnv, 0, 0, 1),
+			bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+		}), "cannot read module import slot 1")
+		// Nested child reading module import at depth 1 (own env at depth 0, module at depth 1) passes.
+		goodChild := &bytecode.Function{
+			Name: "goodChild", NumRegs: 1, Consts: strName,
+			CaptureLayout: bytecode.CaptureLayout{bytecode.NoRegister},
+			Code: []uint32{
+				bytecode.EncodeABC(bytecode.GetImport, 0, 1, 1), 0,
+				bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+			},
+		}
+		require.NoError(t, bytecode.Verify(makeMod([]uint32{
+			bytecode.EncodeABx(bytecode.Closure, 0, 0),
+			bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+		}, goodChild)))
+		// Nested child reading module import at wrong depth 0 (own env!) rejected.
+		badChildDepth := &bytecode.Function{
+			Name: "badChildDepth", NumRegs: 1, Consts: strName,
+			CaptureLayout: bytecode.CaptureLayout{bytecode.NoRegister},
+			Code: []uint32{
+				bytecode.EncodeABC(bytecode.GetImport, 0, 0, 0), 0,
+				bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+			},
+		}
+		assertVerifyErr(t, makeMod([]uint32{
+			bytecode.EncodeABx(bytecode.Closure, 0, 0),
+			bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+		}, badChildDepth), "not a non-namespace module import")
+
+		// Child captured at two PushEnv sites (sizes 5 and 2): slot 1 passes, slot 2 fails.
+		multiChildOK := &bytecode.Function{
+			Name: "multiOK", NumRegs: 1,
+			Code: []uint32{
+				bytecode.EncodeABC(bytecode.GetEnv, 0, 0, 1),
+				bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+			},
+		}
+		multiChildBad := &bytecode.Function{
+			Name: "multiBad", NumRegs: 1,
+			Code: []uint32{
+				bytecode.EncodeABC(bytecode.GetEnv, 0, 0, 2),
+				bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+			},
+		}
+		parentCode := []uint32{
+			bytecode.EncodeABx(bytecode.PushEnv, 0, 5),
+			bytecode.EncodeABx(bytecode.Closure, 0, 0),
+			bytecode.EncodeABC(bytecode.PopEnv, 0, 0, 0),
+			bytecode.EncodeABx(bytecode.PushEnv, 0, 2),
+			bytecode.EncodeABx(bytecode.Closure, 0, 0),
+			bytecode.EncodeABC(bytecode.PopEnv, 0, 0, 0),
+			bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+		}
+		require.NoError(t, bytecode.Verify(&bytecode.Function{
+			NumRegs: 1, Children: []*bytecode.Function{multiChildOK}, Code: parentCode,
+		}))
+		assertVerifyErr(t, &bytecode.Function{
+			NumRegs: 1, Children: []*bytecode.Function{multiChildBad}, Code: parentCode,
+		}, "env slot 2 out of range [0, 2)")
+
+		// Duplicate Module.Links.Imports slot rejected.
+		assertVerifyErr(t, &bytecode.Function{
+			Kind: bytecode.KindModule, NumRegs: 1,
+			CaptureLayout: bytecode.CaptureLayout{bytecode.NoRegister},
+			Module: &bytecode.Module{
+				BodyPC: 0,
+				Links: &bytecode.Links{
+					Requests: []bytecode.Request{{Specifier: "./dep.js"}},
+					Imports: []bytecode.Import{
+						{Request: 0, Name: "a", Namespace: false, Slot: 0},
+						{Request: 0, Namespace: true, Slot: 0},
+					},
+				},
+			},
+			Code: validRet,
+		}, "duplicate slot 0")
+
+		// Module.Exports overlapping non-namespace import slot rejected.
+		assertVerifyErr(t, &bytecode.Function{
+			Kind: bytecode.KindModule, NumRegs: 1,
+			CaptureLayout: bytecode.CaptureLayout{bytecode.NoRegister},
+			Module: &bytecode.Module{
+				BodyPC:  0,
+				Exports: []bytecode.Export{{Name: "a", Slot: 0}},
+				Links: &bytecode.Links{
+					Requests: []bytecode.Request{{Specifier: "./dep.js"}},
+					Imports:  []bytecode.Import{{Request: 0, Name: "a", Namespace: false, Slot: 0}},
+				},
+			},
+			Code: validRet,
+		}, "overlaps non-namespace import slot")
+	})
+
+	// [P0-6] Handler StackDepth checked against active envDepth; CopyEnv rejected at depth 0.
+	t.Run("handler_stackdepth_and_copyenv", func(t *testing.T) {
+		// Repro from audit #46: PushEnv x2, PopEnv x2, Throw at depth 0 with handler StackDepth=2.
+		assertVerifyErr(t, &bytecode.Function{
+			NumRegs: 1,
+			Code: []uint32{
+				bytecode.EncodeABx(bytecode.PushEnv, 0, 1),   // pc=0
+				bytecode.EncodeABx(bytecode.PushEnv, 0, 1),   // pc=1
+				bytecode.EncodeABC(bytecode.PopEnv, 0, 0, 0), // pc=2
+				bytecode.EncodeABC(bytecode.PopEnv, 0, 0, 0), // pc=3
+				bytecode.EncodeABC(bytecode.Throw, 0, 0, 0),  // pc=4 (depth 0!)
+				bytecode.EncodeABC(bytecode.PopEnv, 0, 0, 0), // pc=5 (handler)
+				bytecode.EncodeABC(bytecode.PopEnv, 0, 0, 0), // pc=6
+				bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+			},
+			Handlers: []bytecode.Handler{{
+				Start: 4, End: 5, Handler: 5, StackDepth: 2, Kind: bytecode.HandlerCatch, Reg: 0,
+			}},
+		}, "StackDepth 2 exceeds active env depth 0")
+
+		// CopyEnv at depth 0 rejected.
+		assertVerifyErr(t, &bytecode.Function{
+			Code: []uint32{
+				bytecode.EncodeABC(bytecode.CopyEnv, 0, 0, 0),
+				bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+			},
+		}, "CopyEnv requires active PushEnv")
+
+		// CopyEnv at depth 1 passes.
+		require.NoError(t, bytecode.Verify(&bytecode.Function{
+			Code: []uint32{
+				bytecode.EncodeABx(bytecode.PushEnv, 0, 1),
+				bytecode.EncodeABC(bytecode.CopyEnv, 0, 0, 0),
+				bytecode.EncodeABC(bytecode.PopEnv, 0, 0, 0),
+				bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+			},
+		}))
+	})
+
+	// [P0-7] ConstTemplate len(Cooked) == len(Raw).
+	t.Run("const_template_lengths", func(t *testing.T) {
+		assertVerifyErr(t, &bytecode.Function{
+			NumRegs: 1, ICCount: 1,
+			Consts: []bytecode.Const{{Kind: bytecode.ConstTemplate, Cooked: []string{"a", "b"}, Raw: []string{"a"}}},
+			Code: []uint32{
+				bytecode.EncodeABC(bytecode.GetTemplate, 0, 0, 0), bytecode.ExtraArg(0, 0),
+				bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+			},
+		}, "Cooked length 2 != Raw length 1")
+		assertVerifyErr(t, &bytecode.Function{
+			Consts: []bytecode.Const{{Kind: bytecode.ConstTemplate, Cooked: []string{"a"}, Raw: []string{"a", "b"}}},
+			Code:   validRet,
+		}, "Cooked length 1 != Raw length 2")
+	})
+
+	// [P0-8] KindModule / Module pairing, BodyPC bounds, and prologue validation.
+	t.Run("module_kind_and_prologue", func(t *testing.T) {
+		// KindModule with nil Module rejected.
+		assertVerifyErr(t, &bytecode.Function{
+			Kind: bytecode.KindModule, Code: validRet,
+		}, "KindModule function missing Module metadata")
+		// Non-module with non-nil Module rejected.
+		assertVerifyErr(t, &bytecode.Function{
+			Kind: bytecode.KindScript, Module: &bytecode.Module{BodyPC: 0}, Code: validRet,
+		}, "non-module function")
+		// KindModule / KindScript as nested child rejected.
+		assertVerifyErr(t, &bytecode.Function{
+			Kind: bytecode.KindScript,
+			Children: []*bytecode.Function{{
+				Kind: bytecode.KindModule, Module: &bytecode.Module{BodyPC: 0}, Code: validRet,
+			}},
+			Code: validRet,
+		}, "top-level kind")
+		assertVerifyErr(t, &bytecode.Function{
+			Kind:     bytecode.KindScript,
+			Children: []*bytecode.Function{{Kind: bytecode.KindScript, Code: validRet}},
+			Code:     validRet,
+		}, "top-level kind")
+
+		// Prologue SetEnv with non-zero depth rejected.
+		assertVerifyErr(t, &bytecode.Function{
+			Kind: bytecode.KindModule, NumRegs: 1,
+			CaptureLayout: bytecode.CaptureLayout{bytecode.NoRegister},
+			Module:        &bytecode.Module{BodyPC: 2},
+			Code: []uint32{
+				bytecode.EncodeABC(bytecode.LoadHole, 0, 0, 0),
+				bytecode.EncodeABC(bytecode.SetEnv, 0, 1, 0),
+				bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+			},
+		}, "module prologue SetEnv depth 1 must be 0")
+		// Prologue SetEnv OOB slot rejected.
+		assertVerifyErr(t, &bytecode.Function{
+			Kind: bytecode.KindModule, NumRegs: 1,
+			Module: &bytecode.Module{BodyPC: 1},
+			Code: []uint32{
+				bytecode.EncodeABC(bytecode.SetEnv, 0, 0, 5),
+				bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+			},
+		}, "module prologue SetEnv slot 5 out of range")
+		// Prologue SetEnvW OOB slot rejected.
+		assertVerifyErr(t, &bytecode.Function{
+			Kind: bytecode.KindModule, NumRegs: 1,
+			Module: &bytecode.Module{BodyPC: 2},
+			Code: []uint32{
+				bytecode.EncodeABC(bytecode.SetEnvW, 0, 0, 0), 5,
+				bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+			},
+		}, "module prologue SetEnvW slot 5 out of range")
+		// Prologue AsyncFunc without prior Closure rejected.
+		assertVerifyErr(t, &bytecode.Function{
+			Kind: bytecode.KindModule, NumRegs: 1,
+			Module: &bytecode.Module{BodyPC: 1},
+			Code: []uint32{
+				bytecode.EncodeABC(bytecode.AsyncFunc, 0, 0, 0),
+				bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+			},
+		}, "not initialized by Closure")
+		// Valid full prologue (LoadHole, SetEnv, Closure, AsyncFunc, GenFunc, SetEnvW) passes.
+		childAsync := &bytecode.Function{Name: "af", Async: true, Code: validRet}
+		childGen := &bytecode.Function{Name: "gf", Generator: true, Code: validRet}
+		require.NoError(t, bytecode.Verify(&bytecode.Function{
+			Kind: bytecode.KindModule, NumRegs: 2,
+			CaptureLayout: bytecode.CaptureLayout{bytecode.NoRegister, bytecode.NoRegister, bytecode.NoRegister},
+			Children:      []*bytecode.Function{childAsync, childGen},
+			Module:        &bytecode.Module{BodyPC: 9},
+			Code: []uint32{
+				bytecode.EncodeABC(bytecode.LoadHole, 0, 0, 0),   // 0
+				bytecode.EncodeABC(bytecode.SetEnv, 0, 0, 0),     // 1
+				bytecode.EncodeABx(bytecode.Closure, 0, 0),       // 2
+				bytecode.EncodeABC(bytecode.AsyncFunc, 0, 0, 0),  // 3
+				bytecode.EncodeABC(bytecode.SetEnv, 0, 0, 1),     // 4
+				bytecode.EncodeABx(bytecode.Closure, 1, 1),       // 5
+				bytecode.EncodeABC(bytecode.GenFunc, 1, 0, 0),    // 6
+				bytecode.EncodeABC(bytecode.SetEnvW, 1, 0, 0), 2, // 7..8
+				bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0), // 9 (BodyPC)
+			},
+		}))
+	})
+
+	// [P0-9] EvalScope / EvalLevel cycle, parallel slice lengths, and Var/This/Fields bounds.
+	t.Run("eval_scope_validation", func(t *testing.T) {
+		callEvalCode := []uint32{
+			bytecode.EncodeABC(bytecode.CallEval, 0, 0, 0), 0,
+			bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+		}
+		// Self-cycle in EvalLevel.Outer.
+		cyc := &bytecode.EvalLevel{Names: []string{"a"}, Kinds: []uint8{0}, TDZ: []bool{false}}
+		cyc.Outer = cyc
+		assertVerifyErr(t, &bytecode.Function{
+			NumRegs: 3, CaptureLayout: bytecode.CaptureLayout{bytecode.NoRegister},
+			Extra: &bytecode.Extra{Evals: []*bytecode.EvalScope{{Env: cyc, Var: -1, This: -1, Fields: -1}}},
+			Code:  callEvalCode,
+		}, "cycle in EvalLevel.Outer")
+		// Mismatched Kinds length.
+		assertVerifyErr(t, &bytecode.Function{
+			NumRegs: 3, CaptureLayout: bytecode.CaptureLayout{bytecode.NoRegister},
+			Extra: &bytecode.Extra{Evals: []*bytecode.EvalScope{{
+				Env: &bytecode.EvalLevel{Names: []string{"a"}, TDZ: []bool{false}},
+				Var: -1, This: -1, Fields: -1,
+			}}},
+			Code: callEvalCode,
+		}, "Kinds length 0 != Names length 1")
+		// Mismatched TDZ length.
+		assertVerifyErr(t, &bytecode.Function{
+			NumRegs: 3, CaptureLayout: bytecode.CaptureLayout{bytecode.NoRegister},
+			Extra: &bytecode.Extra{Evals: []*bytecode.EvalScope{{
+				Env: &bytecode.EvalLevel{Names: []string{"a"}, Kinds: []uint8{0}},
+				Var: -1, This: -1, Fields: -1,
+			}}},
+			Code: callEvalCode,
+		}, "TDZ length 0 != Names length 1")
+		// Out-of-range This / Var / Fields.
+		validLvl := &bytecode.EvalLevel{Names: []string{"a"}, Kinds: []uint8{0}, TDZ: []bool{false}}
+		assertVerifyErr(t, &bytecode.Function{
+			NumRegs: 3, CaptureLayout: bytecode.CaptureLayout{bytecode.NoRegister},
+			Extra: &bytecode.Extra{Evals: []*bytecode.EvalScope{{Env: validLvl, Var: 1, This: -1, Fields: -1}}},
+			Code:  callEvalCode,
+		}, "Var 1 out of range")
+		assertVerifyErr(t, &bytecode.Function{
+			NumRegs: 3, CaptureLayout: bytecode.CaptureLayout{bytecode.NoRegister},
+			Extra: &bytecode.Extra{Evals: []*bytecode.EvalScope{{Env: validLvl, Var: -1, This: 5, Fields: -1}}},
+			Code:  callEvalCode,
+		}, "This 5 out of range")
+		assertVerifyErr(t, &bytecode.Function{
+			NumRegs: 3, CaptureLayout: bytecode.CaptureLayout{bytecode.NoRegister},
+			Extra: &bytecode.Extra{Evals: []*bytecode.EvalScope{{Env: validLvl, Var: -1, This: -1, Fields: -2}}},
+			Code:  callEvalCode,
+		}, "Fields -2 out of range")
+		// EvalScope.Env deeper than active env chain rejected.
+		assertVerifyErr(t, &bytecode.Function{
+			NumRegs: 3, // no CaptureLayout -> active chain length 0
+			Extra:   &bytecode.Extra{Evals: []*bytecode.EvalScope{{Env: validLvl, Var: 0, This: 0, Fields: -1}}},
+			Code:    callEvalCode,
+		}, "EvalScope.Env depth exceeds active env chain length 0")
+		// Valid EvalScope matching active env chain passes.
+		require.NoError(t, bytecode.Verify(&bytecode.Function{
+			NumRegs: 3, CaptureLayout: bytecode.CaptureLayout{bytecode.NoRegister},
+			Extra: &bytecode.Extra{Evals: []*bytecode.EvalScope{{Env: validLvl, Var: 0, This: 0, Fields: -1}}},
+			Code:  callEvalCode,
+		}))
+	})
+
+	// [P1-10] Keyed opcodes Key==true, array-index rejection, and IsASCII consistency.
+	t.Run("keyed_opcodes_and_string_invariants", func(t *testing.T) {
+		noKey := []bytecode.Const{{Kind: bytecode.ConstString, Str: "foo", IsASCII: true, Key: false}}
+		arrIdxKey := []bytecode.Const{{Kind: bytecode.ConstString, Str: "0", IsASCII: true, Key: true}}
+		maxArrIdxKey := []bytecode.Const{{Kind: bytecode.ConstString, Str: "4294967294", IsASCII: true, Key: true}}
+
+		// All 18 keyed opcodes must reject Key==false and canonical array indices.
+		type keyedCase struct {
+			op   bytecode.Op
+			code []uint32
+		}
+		keyedOps := []keyedCase{
+			{bytecode.GetGlobal, []uint32{bytecode.EncodeABC(bytecode.GetGlobal, 0, 0, 0), bytecode.ExtraArg(0, 0), bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0)}},
+			{bytecode.GetGlobalOrUndef, []uint32{bytecode.EncodeABC(bytecode.GetGlobalOrUndef, 0, 0, 0), bytecode.ExtraArg(0, 0), bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0)}},
+			{bytecode.SetGlobal, []uint32{bytecode.EncodeABC(bytecode.SetGlobal, 0, 0, 0), bytecode.ExtraArg(0, 0), bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0)}},
+			{bytecode.SetGlobalSloppy, []uint32{bytecode.EncodeABC(bytecode.SetGlobalSloppy, 0, 0, 0), bytecode.ExtraArg(0, 0), bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0)}},
+			{bytecode.ResolveGlobal, []uint32{bytecode.EncodeABC(bytecode.ResolveGlobal, 0, 0, 0), bytecode.ExtraArg(0, 0), bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0)}},
+			{bytecode.SetGlobalRef, []uint32{bytecode.EncodeABC(bytecode.SetGlobalRef, 0, 1, 0), bytecode.ExtraArg(0, 0), bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0)}},
+			{bytecode.InitGlobal, []uint32{bytecode.EncodeABC(bytecode.InitGlobal, 0, 0, 0), bytecode.ExtraArg(0, 0), bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0)}},
+			{bytecode.SetGlobalVar, []uint32{bytecode.EncodeABC(bytecode.SetGlobalVar, 0, 0, 0), 0, bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0)}},
+			{bytecode.DelGlobal, []uint32{bytecode.EncodeABC(bytecode.DelGlobal, 0, 0, 0), 0, bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0)}},
+			{bytecode.GetProp, []uint32{bytecode.EncodeABC(bytecode.GetProp, 0, 1, 0), bytecode.ExtraArg(0, 0), bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0)}},
+			{bytecode.SetProp, []uint32{bytecode.EncodeABC(bytecode.SetProp, 0, 1, 0), bytecode.ExtraArg(0, 0), bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0)}},
+			{bytecode.SetPropSloppy, []uint32{bytecode.EncodeABC(bytecode.SetPropSloppy, 0, 1, 0), bytecode.ExtraArg(0, 0), bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0)}},
+			{bytecode.DefineField, []uint32{bytecode.EncodeABC(bytecode.DefineField, 0, 1, 0), bytecode.ExtraArg(0, 0), bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0)}},
+			{bytecode.DelProp, []uint32{bytecode.EncodeABC(bytecode.DelProp, 0, 1, 0), 0, bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0)}},
+			{bytecode.DelPropSloppy, []uint32{bytecode.EncodeABC(bytecode.DelPropSloppy, 0, 1, 0), 0, bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0)}},
+			{bytecode.JmpWith, []uint32{bytecode.EncodeAsBx(bytecode.JmpWith, 0, 1), 0, bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0)}},
+			{bytecode.WithGet, []uint32{bytecode.EncodeABC(bytecode.WithGet, 0, 1, 0), bytecode.ExtraArg(0, 0), bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0)}},
+			{bytecode.WithSet, []uint32{bytecode.EncodeABC(bytecode.WithSet, 0, 1, 0), bytecode.ExtraArg(0, 0), bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0)}},
+		}
+		for _, tc := range keyedOps {
+			t.Run(tc.op.String()+"_missing_key", func(t *testing.T) {
+				assertVerifyErr(t, &bytecode.Function{NumRegs: 2, ICCount: 1, Consts: noKey, Code: tc.code}, "Key=true")
+			})
+			t.Run(tc.op.String()+"_array_index", func(t *testing.T) {
+				assertVerifyErr(t, &bytecode.Function{NumRegs: 2, ICCount: 1, Consts: arrIdxKey, Code: tc.code}, "canonical array index")
+				assertVerifyErr(t, &bytecode.Function{NumRegs: 2, ICCount: 1, Consts: maxArrIdxKey, Code: tc.code}, "canonical array index")
+			})
+		}
+
+		// Non-array-index numeric strings ("4294967295", "01", "-1") are allowed as named keys.
+		for _, validName := range []string{"4294967295", "01", "-1", ""} {
+			require.NoError(t, bytecode.Verify(&bytecode.Function{
+				NumRegs: 2, ICCount: 1,
+				Consts: []bytecode.Const{keyConst(validName)},
+				Code: []uint32{
+					bytecode.EncodeABC(bytecode.GetProp, 0, 1, 0), bytecode.ExtraArg(0, 0),
+					bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+				},
+			}), "valid key %q should pass", validName)
+		}
+
+		// ConstString IsASCII consistency.
+		assertVerifyErr(t, &bytecode.Function{
+			Consts: []bytecode.Const{{Kind: bytecode.ConstString, Str: "héllo", IsASCII: true}},
+			Code:   validRet,
+		}, "contains non-ASCII byte")
+		assertVerifyErr(t, &bytecode.Function{
+			Consts: []bytecode.Const{{Kind: bytecode.ConstString, Str: "abc", IsASCII: true, Units: []uint16{'a'}}},
+			Code:   validRet,
+		}, "non-empty Units")
+		assertVerifyErr(t, &bytecode.Function{
+			Consts: []bytecode.Const{{Kind: bytecode.ConstString, Str: "é", IsASCII: false}},
+			Code:   validRet,
+		}, "empty Units")
+		assertVerifyErr(t, &bytecode.Function{
+			Consts: []bytecode.Const{{Kind: bytecode.ConstString, Str: "abc", IsASCII: false, Units: []uint16{'a', 'b', 'c'}}},
+			Code:   validRet,
+		}, "Units are all ASCII")
+		require.NoError(t, bytecode.Verify(&bytecode.Function{
+			Consts: []bytecode.Const{{Kind: bytecode.ConstString, Str: "é", IsASCII: false, Units: []uint16{0xe9}, Key: true}},
+			Code:   validRet,
+		}))
+	})
+
+	// [P1-11] Reject diamond DAG and duplicate children in Children.
+	t.Run("diamond_dag_rejected", func(t *testing.T) {
+		shared := &bytecode.Function{Name: "shared", Code: validRet}
+		a := &bytecode.Function{Name: "a", Code: validRet, Children: []*bytecode.Function{shared}}
+		b := &bytecode.Function{Name: "b", Code: validRet, Children: []*bytecode.Function{shared}}
+		root := &bytecode.Function{Name: "root", Code: validRet, Children: []*bytecode.Function{a, b}}
+		assertVerifyErr(t, root, "duplicate child function")
+
+		dupSame := &bytecode.Function{Name: "dup", Code: validRet, Children: []*bytecode.Function{shared, shared}}
+		assertVerifyErr(t, dupSame, "duplicate child function")
+	})
+
+	// [P1-12] Bound ICCount <= MaxBx+1 and cumulative totalICs <= math.MaxUint32.
+	t.Run("ic_count_bounds_and_overflow", func(t *testing.T) {
+		assertVerifyErr(t, &bytecode.Function{ICCount: bytecode.MaxBx + 2, Code: validRet}, "ICCount 65537 exceeds maximum 65536")
+		require.NoError(t, bytecode.Verify(&bytecode.Function{ICCount: bytecode.MaxBx + 1, Code: validRet}))
+
+		// 257 * 257 = 66049 functions * 65536 ICs = 4,328,587,264 > MaxUint32.
+		mids := make([]*bytecode.Function, 257)
+		for i := range mids {
+			leaves := make([]*bytecode.Function, 257)
+			for j := range leaves {
+				leaves[j] = &bytecode.Function{ICCount: bytecode.MaxBx + 1, Code: validRet}
+			}
+			mids[i] = &bytecode.Function{ICCount: bytecode.MaxBx + 1, Children: leaves, Code: validRet}
+		}
+		root := &bytecode.Function{ICCount: bytecode.MaxBx + 1, Children: mids, Code: validRet}
+		assertVerifyErr(t, root, "overflows uint32")
+	})
+
+	// [P1-13] Prevent packed fr.pc overflow (PushEnv loops, envDepth > 127, nextPC >= 1<<24).
+	t.Run("packed_pc_and_pushenv_loops", func(t *testing.T) {
+		// Positive-depth PushEnv loop rejected.
+		assertVerifyErr(t, &bytecode.Function{
+			Code: []uint32{
+				bytecode.EncodeABx(bytecode.PushEnv, 0, 1),
+				bytecode.EncodeAsBx(bytecode.Jmp, 0, -2),
+			},
+		}, "PushEnv grows environment stack across loop")
+		// Net +1 PushEnv loop rejected.
+		assertVerifyErr(t, &bytecode.Function{
+			Code: []uint32{
+				bytecode.EncodeABx(bytecode.PushEnv, 0, 1),
+				bytecode.EncodeABx(bytecode.PushEnv, 0, 1),
+				bytecode.EncodeABC(bytecode.PopEnv, 0, 0, 0),
+				bytecode.EncodeAsBx(bytecode.Jmp, 0, -4),
+			},
+		}, "PushEnv grows environment stack across loop")
+		// Balanced PushEnv/PopEnv loop passes.
+		require.NoError(t, bytecode.Verify(&bytecode.Function{
+			Code: []uint32{
+				bytecode.EncodeABx(bytecode.PushEnv, 0, 1),
+				bytecode.EncodeABC(bytecode.PopEnv, 0, 0, 0),
+				bytecode.EncodeAsBx(bytecode.Jmp, 0, -3),
+			},
+		}))
+
+		// 128 nested PushEnv before suspending ops / CallEval / CoerceThis rejected; 127 passes.
+		packedOps := []struct {
+			name string
+			code []uint32
+		}{
+			{"GenStart", []uint32{bytecode.EncodeABC(bytecode.GenStart, 0, 0, 0)}},
+			{"Yield", []uint32{bytecode.EncodeABC(bytecode.Yield, 0, 2, 0)}},
+			{"AsyncStart", []uint32{bytecode.EncodeABC(bytecode.AsyncStart, 0, 0, 0)}},
+			{"AsyncGenStart", []uint32{bytecode.EncodeABC(bytecode.AsyncGenStart, 0, 0, 0)}},
+			{"Await", []uint32{bytecode.EncodeABC(bytecode.Await, 0, 2, 0)}},
+			{"AsyncYield", []uint32{bytecode.EncodeABC(bytecode.AsyncYield, 0, 2, 0)}},
+			{"CallEval", []uint32{bytecode.EncodeABC(bytecode.CallEval, 0, 0, 0), 0}},
+			{"CoerceThis", []uint32{bytecode.EncodeABC(bytecode.CoerceThis, 0, 0, 0)}},
+		}
+		for _, tc := range packedOps {
+			t.Run(tc.name+"_depth_128", func(t *testing.T) {
+				code := make([]uint32, 0, 132)
+				for range 128 {
+					code = append(code, bytecode.EncodeABx(bytecode.PushEnv, 0, 1))
+				}
+				code = append(code, tc.code...)
+				code = append(code, bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0))
+				assertVerifyErr(t, &bytecode.Function{
+					NumRegs: 4,
+					Extra:   &bytecode.Extra{Evals: []*bytecode.EvalScope{{Var: -1, This: -1, Fields: -1}}},
+					Code:    code,
+				}, "exceeds maximum 127")
+			})
+		}
+		// Exactly 127 PushEnv + CoerceThis passes.
+		code127 := make([]uint32, 0, 129)
+		for range 127 {
+			code127 = append(code127, bytecode.EncodeABx(bytecode.PushEnv, 0, 1))
+		}
+		code127 = append(code127, bytecode.EncodeABC(bytecode.CoerceThis, 0, 0, 0), bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0))
+		require.NoError(t, bytecode.Verify(&bytecode.Function{Code: code127}))
+
+		// nextPC >= 1<<24 at packed-PC op (CoerceThis) and Module.BodyPC >= 1<<24 rejected.
+		if !testing.Short() {
+			const limit = 1 << 24
+			big := make([]uint32, limit+2)
+			for i := range big {
+				big[i] = bytecode.EncodeABC(bytecode.LoadHole, 0, 0, 0)
+			}
+			// Jump forward in 32767-word hops from pc=0 to pc=limit-1 so verifyFlow visits ~513 PCs.
+			for pc := 0; pc < limit-1; {
+				step := min(32767, (limit-1)-(pc+1))
+				big[pc] = bytecode.EncodeAsBx(bytecode.Jmp, 0, int16(step))
+				pc += 1 + step
+			}
+			big[limit-1] = bytecode.EncodeABC(bytecode.CoerceThis, 0, 0, 0) // nextPC == 1<<24
+			big[limit] = bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0)
+			big[limit+1] = bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0)
+			assertVerifyErr(t, &bytecode.Function{NumRegs: 1, Code: big}, "resume PC 16777216 exceeds maximum")
+
+			// Module.BodyPC == 1<<24 rejected (even when < len(code)).
+			big[0] = bytecode.EncodeABC(bytecode.LoadHole, 0, 0, 0)
+			big[limit-1] = bytecode.EncodeABC(bytecode.LoadHole, 0, 0, 0)
+			assertVerifyErr(t, &bytecode.Function{
+				Kind:    bytecode.KindModule,
+				NumRegs: 1,
+				Module:  &bytecode.Module{BodyPC: limit},
+				Code:    big,
+			}, "Module.BodyPC 16777216 exceeds maximum")
+		}
+	})
+
+	// [P2] GetElemRef x0 <= MaxRegister, Function.Kind range, and VerifyAll.
+	t.Run("p2_getelemref_kind_and_verifyall", func(t *testing.T) {
+		assertVerifyErr(t, &bytecode.Function{
+			NumRegs: 260,
+			Code: []uint32{
+				bytecode.EncodeABC(bytecode.GetElemRef, 3, 1, 2), 256,
+				bytecode.EncodeABC(bytecode.RetUndef, 0, 0, 0),
+			},
+		}, "exceeds MaxRegister (255)")
+
+		assertVerifyErr(t, &bytecode.Function{
+			Kind: bytecode.KindDerivedCtor + 1,
+			Code: validRet,
+		}, "invalid function kind")
+
+		// VerifyAll checks.
+		require.NoError(t, bytecode.VerifyAll(nil))
+		require.NoError(t, bytecode.VerifyAll([]*bytecode.Function{}))
+		mod1 := compileModule(t, `export const a = 1;`)
+		mod2 := compileModule(t, `export const b = 2;`)
+		require.NoError(t, bytecode.VerifyAll([]*bytecode.Function{mod1, mod2, mod1}))
+		require.Error(t, bytecode.VerifyAll([]*bytecode.Function{mod1, nil}))
+		bad := &bytecode.Function{Name: "bad", Code: nil}
+		require.Error(t, bytecode.VerifyAll([]*bytecode.Function{mod1, bad}))
 	})
 }

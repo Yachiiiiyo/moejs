@@ -98,6 +98,64 @@ func TestModuleAndScriptVerifyAndAnalyze(t *testing.T) {
 		assert.Equal(t, []string{"./dep1.js", "./dep2.js"}, la.Imports)
 	})
 
+	t.Run("linked_module_aggregates_dependencies", func(t *testing.T) {
+		depEval, err := moejs.Compile("dep_eval.js", `
+			export function danger(code) {
+				globalSink = Function("return 1")();
+				return eval(code);
+			}
+		`)
+		require.NoError(t, err)
+		depImport, err := moejs.Compile("dep_import.js", `
+			export async function load(spec) {
+				const re = /foo/i;
+				return re.test(spec) ? import(spec) : import.meta;
+			}
+		`)
+		require.NoError(t, err)
+		entry, err := moejs.Compile("entry_clean.js", `
+			import { danger } from "./dep_eval.js";
+			import { load } from "./dep_import.js";
+			export function run(x) { return [danger, load, x]; }
+		`)
+		require.NoError(t, err)
+
+		// Unlinked entry looks clean on its own.
+		ua := entry.Analyze()
+		assert.False(t, ua.UsesEval)
+		assert.False(t, ua.UsesFunctionCtor)
+		assert.False(t, ua.UsesDynamicImport)
+		assert.False(t, ua.UsesImportMeta)
+		assert.False(t, ua.UsesAsync)
+		assert.Zero(t, ua.RegExpCount)
+
+		// Linked entry aggregates every dependency in the module graph.
+		linked, err := moejs.Link(entry, func(_ moejs.Referrer, spec string) (*moejs.Module, error) {
+			switch spec {
+			case "./dep_eval.js":
+				return depEval, nil
+			case "./dep_import.js":
+				return depImport, nil
+			}
+			return nil, os.ErrNotExist
+		})
+		require.NoError(t, err)
+		require.NoError(t, linked.Verify())
+
+		la := linked.Analyze()
+		assert.Equal(t, []string{"run"}, la.Exports)
+		assert.Equal(t, []string{"./dep_eval.js", "./dep_import.js"}, la.Imports)
+		assert.True(t, la.UsesEval, "linked Analyze must surface eval in dependency module")
+		assert.True(t, la.UsesFunctionCtor, "linked Analyze must surface Function ctor in dependency module")
+		assert.True(t, la.UsesDynamicImport, "linked Analyze must surface dynamic import in dependency module")
+		assert.True(t, la.UsesImportMeta, "linked Analyze must surface import.meta in dependency module")
+		assert.True(t, la.UsesAsync, "linked Analyze must surface async in dependency module")
+		assert.Contains(t, la.GlobalsWritten, "globalSink")
+		assert.Equal(t, 1, la.RegExpCount)
+		assert.Greater(t, la.FunctionCount, ua.FunctionCount)
+		assert.Greater(t, la.InstructionCount, ua.InstructionCount)
+	})
+
 	t.Run("script_verify_and_analyze", func(t *testing.T) {
 		sc, err := moejs.CompileScript("s.js", `
 			function helper(o) {
@@ -118,6 +176,30 @@ func TestModuleAndScriptVerifyAndAnalyze(t *testing.T) {
 		assert.True(t, a.UsesEval)
 		assert.Contains(t, a.GlobalsWritten, "out")
 		assert.Contains(t, a.GlobalsRead, "val")
+	})
+
+	t.Run("script_sloppy_eval_no_with_and_top_level_decls", func(t *testing.T) {
+		sc, err := moejs.CompileScript("eval_only.js", `
+			let topLet = 1;
+			const topConst = 2;
+			class TopClass {}
+			var uninitVar;
+			function f() {
+				eval("var x = 1");
+				return x;
+			}
+		`)
+		require.NoError(t, err)
+		require.NoError(t, sc.Verify())
+
+		a := sc.Analyze()
+		assert.True(t, a.UsesEval)
+		assert.False(t, a.UsesWith, "sloppy direct eval without with statement must not set UsesWith")
+		assert.Contains(t, a.GlobalsWritten, "topLet")
+		assert.Contains(t, a.GlobalsWritten, "topConst")
+		assert.Contains(t, a.GlobalsWritten, "TopClass")
+		assert.Contains(t, a.GlobalsWritten, "uninitVar")
+		assert.Contains(t, a.GlobalsWritten, "f")
 	})
 }
 

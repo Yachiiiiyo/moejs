@@ -61,10 +61,14 @@ type Module struct {
 	// appears in the module's code, at any depth.
 	Async, HasDirectEval bool
 
-	// tsTypeNames records top-level type-only local names declared by
-	// `type`, `interface`, `declare`, or stripped type-only imports when
-	// Options.TypeScript is set, for eliding type-only local export specifiers.
-	tsTypeNames map[string]bool
+	// tsTypeNames records top-level pure type-only local names declared by
+	// `type`, `interface`, or stripped type-only imports when Options.TypeScript
+	// is set, for eliding type-only local exports and `export default TypeName`.
+	// tsAmbientNames records top-level ambient value declarations (`declare
+	// var/let/const/function/class/enum/namespace`), which may be elided from
+	// local `export { X }` but must not elide `export default X`.
+	tsTypeNames    map[string]bool
+	tsAmbientNames map[string]bool
 }
 
 // Script is a parsed script. Strict is set when its directive prologue

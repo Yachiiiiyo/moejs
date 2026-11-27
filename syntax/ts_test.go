@@ -1,8 +1,10 @@
 package syntax
 
 import (
+	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -632,4 +634,451 @@ func TestTSDeepTypeNestingLimit(t *testing.T) {
 	var se *Error
 	require.ErrorAs(t, err, &se)
 	assert.Contains(t, se.Message(), "Nesting too deep")
+}
+
+func TestTSBacktrackingMemoAndStop(t *testing.T) {
+	t.Run("nested generic-call fallback stays fast at N=30", func(t *testing.T) {
+		const n = 30
+		src := strings.Repeat("f<(a=", n) + "1" + strings.Repeat(")>+1", n) + ";"
+		start := time.Now()
+		_, err := ParseModuleTS("dos1.ts", src, Options{})
+		elapsed := time.Since(start)
+		require.NoError(t, err)
+		assert.Less(t, elapsed, 200*time.Millisecond, "speculative backtracking must not be exponential")
+	})
+
+	t.Run("nested parens-mapped-as type stays fast at N=30", func(t *testing.T) {
+		const n = 30
+		src := "type T = " + strings.Repeat("({ [1 as ", n) + "number" + strings.Repeat("]: number })", n) + ";"
+		start := time.Now()
+		_, err := ParseModuleTS("dos2.ts", src, Options{})
+		elapsed := time.Since(start)
+		require.NoError(t, err)
+		assert.Less(t, elapsed, 200*time.Millisecond, "type backtracking must not be exponential")
+	})
+
+	t.Run("nested valid arrows with default initializers stay linear", func(t *testing.T) {
+		const n = 40
+		src := "const f = " + strings.Repeat("(a: number = ", n) + "1" + strings.Repeat(") => a", n) + ";"
+		start := time.Now()
+		_, err := ParseModuleTS("arrows.ts", src, Options{})
+		elapsed := time.Since(start)
+		require.NoError(t, err)
+		assert.Less(t, elapsed, 200*time.Millisecond)
+	})
+
+	t.Run("Options.Stop interrupts speculative and type loops promptly", func(t *testing.T) {
+		sentinel := errors.New("stop-ts-parse")
+		calls := 0
+		opts := Options{
+			Stop: func() error {
+				calls++
+				if calls >= 2 {
+					return sentinel
+				}
+				return nil
+			},
+		}
+		// Large single-statement type union triggers pollTS without returning to statement loop.
+		src := "type Big = " + strings.Repeat("number | ", 5000) + "string;"
+		_, err := ParseModuleTS("stop1.ts", src, opts)
+		require.ErrorIs(t, err, sentinel)
+
+		// Large speculative expression triggers pollTS inside tryTS/peekTS.
+		calls = 0
+		src2 := strings.Repeat("f<(a=", 150) + "1" + strings.Repeat(")>+1", 150) + ";"
+		_, err = ParseModuleTS("stop2.ts", src2, opts)
+		require.ErrorIs(t, err, sentinel)
+	})
+}
+
+func TestTSSkipTSTemplateDepthLimit(t *testing.T) {
+	n := MaxNestingDepth + 200
+	src := "declare global { const s = " + strings.Repeat("`${", n) + "1" + strings.Repeat("}`", n) + "; }"
+	_, err := ParseModuleTS("tpldepth.ts", src, Options{})
+	var se *Error
+	require.ErrorAs(t, err, &se)
+	assert.Contains(t, se.Message(), "Nesting too deep")
+}
+
+func TestTSAccessorClassFieldRejected(t *testing.T) {
+	bad := []string{
+		`class C { accessor x: number = 1; }`,
+		`class C { static accessor x: number = 1; }`,
+		`class C { public accessor x: number = 1; }`,
+		`class C { accessor #x = 1; }`,
+		`class C { accessor [k] = 1; }`,
+		`class C { declare accessor x: number; }`,
+	}
+	for _, src := range bad {
+		_, err := ParseModuleTS("acc.ts", src, Options{})
+		var se *Error
+		require.ErrorAs(t, err, &se, "expected error for: %s", src)
+		assert.Contains(t, se.Message(), "accessor")
+	}
+
+	// Plain members named `accessor` or ASI newline after `accessor` remain valid.
+	parseModuleTS(t, `
+		class C {
+			accessor = 1;
+			accessor2: number = 2;
+		}
+		class D {
+			accessor: number = 1;
+		}
+		class E {
+			accessor() { return 1; }
+		}
+		class F {
+			accessor<T>(x: T): T { return x; }
+		}
+		class G {
+			accessor
+			x = 1
+		}
+	`)
+}
+
+func TestTSClassModifiersASIAndStatic(t *testing.T) {
+	m := parseModuleTS(t, `
+		const k = "comp";
+		class C1 {
+			readonly
+			x = 1
+		}
+		class C2 {
+			declare
+			x = 1
+		}
+		class C3 {
+			public
+			private
+			protected
+			override
+			abstract
+			x = 1
+		}
+		class C4 {
+			readonly
+			*gen() { yield 1; }
+		}
+		class C5 {
+			readonly
+			[k] = 2
+		}
+		class C6 {
+			readonly
+			#p = 3
+		}
+		class C7 {
+			static static
+			x = 1
+		}
+		class C8 {
+			static
+			x = 1
+			static
+			{
+				C8.x = 2;
+			}
+		}
+	`)
+	classes := make(map[string]*Class)
+	Inspect(m, func(n Node) bool {
+		if c, ok := n.(*Class); ok && c.Name != nil {
+			classes[c.Name.Name] = c
+		}
+		return true
+	})
+
+	require.Len(t, classes["C1"].Members, 2)
+	assert.Equal(t, "readonly", classes["C1"].Members[0].Key.(*Ident).Name)
+	assert.Equal(t, "x", classes["C1"].Members[1].Key.(*Ident).Name)
+
+	require.Len(t, classes["C2"].Members, 2)
+	assert.Equal(t, "declare", classes["C2"].Members[0].Key.(*Ident).Name)
+	assert.Equal(t, "x", classes["C2"].Members[1].Key.(*Ident).Name)
+
+	require.Len(t, classes["C3"].Members, 6)
+	require.Len(t, classes["C4"].Members, 2)
+	assert.Equal(t, ClassField, classes["C4"].Members[0].Kind)
+	assert.Equal(t, ClassMethod, classes["C4"].Members[1].Kind)
+
+	require.Len(t, classes["C5"].Members, 2)
+	require.Len(t, classes["C6"].Members, 2)
+
+	require.Len(t, classes["C7"].Members, 2)
+	assert.True(t, classes["C7"].Members[0].Static)
+	assert.Equal(t, "static", classes["C7"].Members[0].Key.(*Ident).Name)
+	assert.False(t, classes["C7"].Members[1].Static)
+	assert.Equal(t, "x", classes["C7"].Members[1].Key.(*Ident).Name)
+
+	require.Len(t, classes["C8"].Members, 2)
+	assert.True(t, classes["C8"].Members[0].Static)
+	assert.Equal(t, "x", classes["C8"].Members[0].Key.(*Ident).Name)
+	assert.Equal(t, ClassStaticBlock, classes["C8"].Members[1].Kind)
+}
+
+func TestTSEatGtTokenSplitting(t *testing.T) {
+	parseModuleTS(t, `
+		function id<T>(x: T): T { return x; }
+		const x: any = 16;
+		const y: any = 16;
+		export const f1 = (n: number): Array<number>=> [n];
+		export const f2 = (n: number): Map<string, Array<number>>=> new Map([["a", [n]]]);
+		export const eq1 = x as Array<number>===y;
+		export const eq2 = x as Array<number>==y;
+		export const eq3 = id<Array<number>>===id;
+		export const sh1 = x as Array<number>>>>1;
+		export const sh2 = x as Map<string, Array<number>>>>>1;
+	`)
+}
+
+func TestTSAsyncAsSatisfies(t *testing.T) {
+	parseModuleTS(t, `
+		const async: any = 42;
+		export const a = async as number;
+		export const b = async satisfies number;
+		export const c = async as const;
+		export const f1 = async as => as + 1;
+		export const f2 = async satisfies => satisfies + 1;
+	`)
+}
+
+func TestTSImportExportTypeAsAs(t *testing.T) {
+	m1 := parseModuleTS(t, `
+		const type = 1;
+		export { type as as };
+	`)
+	require.Len(t, m1.Exports, 1)
+	assert.Equal(t, "as", m1.Exports[0].Name)
+	assert.Equal(t, "type", m1.Exports[0].Local)
+
+	m2 := parseModuleTS(t, `
+		import { type as as } from "./m";
+		export const v = as;
+	`)
+	require.Len(t, m2.Requests, 1)
+	require.Len(t, m2.Imports, 1)
+	assert.Equal(t, "type", m2.Imports[0].Name)
+	assert.Equal(t, "as", m2.Imports[0].Binding.Name)
+
+	m3 := parseModuleTS(t, `
+		import { type as as x, type as, type as t } from "./m";
+		export const v: x | as = t;
+	`)
+	require.Len(t, m3.Imports, 1)
+	assert.Equal(t, "type", m3.Imports[0].Name)
+	assert.Equal(t, "t", m3.Imports[0].Binding.Name)
+
+	m4 := parseModuleTS(t, `
+		const type = 1;
+		export { type as as x, type as, type as as };
+	`)
+	require.Len(t, m4.Exports, 1)
+	assert.Equal(t, "as", m4.Exports[0].Name)
+	assert.Equal(t, "type", m4.Exports[0].Local)
+}
+
+func TestTSExportEmptyFromPreservedOnElision(t *testing.T) {
+	m := parseModuleTS(t, `
+		import { Unused } from "./unused";
+		export {} from "./side-effect";
+		export type T = Unused;
+	`)
+	require.Len(t, m.Requests, 1)
+	assert.Equal(t, "./side-effect", m.Requests[0].Specifier)
+}
+
+func TestTSArrowDefaultParamsAndTemplateRegex(t *testing.T) {
+	parseModuleTS(t, `
+		const a: any = 10;
+		const m: any = new Map();
+		export const f1 = (x: number = a! / 2) => x;
+		export const f2 = (fn: any = <T, U>(p: T, q: U) => p) => fn(1, 2);
+		export const f3 = (x: any = <Map<string, number>>m) => x;
+		export const f4 = (x: any = function(cond: boolean, s: string) { if (cond) /}/.test(s); return 42; }) => x(true, "}");
+		export const f5 = (x: string = ` + "`${/}`/}`" + `) => x;
+		export const f6 = async (x: number = a! / 2) => x;
+		export const f7 = <T>(x: T = a! / 2 as any) => x;
+		type DestrFn = ({ [a! / 2]: b }: any) => void;
+		declare global {
+			const reStr = ` + "`${/}`/}`" + `;
+		}
+	`)
+}
+
+func TestTSInstantiationBeforeLet(t *testing.T) {
+	// Strict / module mode.
+	parseModuleTS(t, `
+		function id<T>(x: T): T { return x; }
+		const f = id<number>
+		let g = 1
+		export const r = f(g);
+	`)
+	// Sloppy script with `let` declaration vs `let` identifier.
+	parseScriptTS(t, `
+		function id<T>(x: T): T { return x; }
+		var f = id<number>
+		let g = 1;
+	`)
+	parseScriptTS(t, `
+		var a = 1, b = 2, let = 0;
+		var c = a < b >
+		let;
+	`)
+}
+
+func TestTSDeclareAmbientExportDefaultPreserved(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+	}{
+		{"declare const", `declare const HOST_VAL: number; export default HOST_VAL;`},
+		{"declare let", `declare let HOST_VAL: number; export default HOST_VAL;`},
+		{"declare var", `declare var HOST_VAL: number; export default HOST_VAL;`},
+		{"declare function", `declare function HOST_FN(): void; export default HOST_FN;`},
+		{"declare class", `declare class HOST_CLS {} export default HOST_CLS;`},
+		{"merged interface + declare const", `interface HOST_VAL { a: number } declare const HOST_VAL: HOST_VAL; export default HOST_VAL;`},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			m := parseModuleTS(t, tt.src)
+			require.Len(t, m.Exports, 1)
+			assert.Equal(t, "default", m.Exports[0].Name)
+		})
+	}
+
+	// Pure type-only `declare type` / `declare interface` still elide `export default`.
+	m1 := parseModuleTS(t, `declare type T = number; export default T;`)
+	assert.Empty(t, m1.Exports)
+	m2 := parseModuleTS(t, `declare interface I { a: number } export default I;`)
+	assert.Empty(t, m2.Exports)
+}
+
+func TestTSInvalidAwaitRestAndWrappedTargetsRejected(t *testing.T) {
+	bad := []struct {
+		name string
+		src  string
+	}{
+		{"async rest array await", `const f = async (...[a = await 1]) => a;`},
+		{"async rest object await", `const f = async (...{ a = await 1 }) => a;`},
+		{"async typed param await", `const f = async (a: number = await 1) => a;`},
+		{"async nested arrow param await", `const f = async (a = (b = await 1) => b) => a;`},
+		{"arrow param as", `const f = (a as number) => a;`},
+		{"arrow param non-null", `const f = (a!) => a;`},
+		{"arrow param angle", `const f = (<number>a) => a;`},
+		{"arrow param satisfies", `const f = (a satisfies number) => a;`},
+		{"arrow param obj as", `const f = ({ a } as any) => a;`},
+		{"arrow param arr as", `const f = ([a] as any) => a;`},
+		{"assign obj as", `let a: any; ({ a } as any = { a: 1 });`},
+		{"assign ident as", `let a: any; a as any = 1;`},
+		{"assign ident non-null", `let a: any; a! = 1;`},
+		{"assign ident angle", `let a: any; (<any>a) = 1;`},
+		{"update as", `let a: any; (a as number)++;`},
+		{"update non-null", `let a: any; a!++;`},
+		{"destr elem as", `let a: any; [a as any] = [1];`},
+		{"for-of as", `let a: any; for (a as any of [1]) {}`},
+	}
+	for _, tt := range bad {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := ParseModuleTS("badtarget.ts", tt.src, Options{})
+			var se *Error
+			require.ErrorAs(t, err, &se, "expected SyntaxError for: %s", tt.src)
+		})
+	}
+
+	// Valid cases must keep working.
+	parseModuleTS(t, `
+		async function ok() { async(a = await 1); }
+		let o: any = { x: 1 };
+		o!.x = 2;
+		(o as any).x = 3;
+		(<any>o).x = 4;
+		export const f = async (a = async () => await 1) => a;
+	`)
+}
+
+func TestTSP2Fixes(t *testing.T) {
+	t.Run("switch-scoped type/interface does not leak to module top level", func(t *testing.T) {
+		_, err := ParseModuleTS("sw.ts", `switch (0) { case 0: type Inner = number; } export { Inner };`, Options{})
+		var se *Error
+		require.ErrorAs(t, err, &se)
+		assert.Contains(t, se.Message(), "not defined")
+
+		m := parseModuleTS(t, `switch (0) { case 0: interface GlobalVal {} } export default GlobalVal;`)
+		require.Len(t, m.Exports, 1)
+		assert.Equal(t, "default", m.Exports[0].Name)
+	})
+
+	t.Run("infer extends inside conditional-allowed contexts", func(t *testing.T) {
+		parseModuleTS(t, `
+			type X<T> = T extends { a: (infer U extends string ? 1 : 2) } ? U : never;
+			type Y<T> = T extends { a: infer U extends string ? 1 : 2 } ? U : never;
+			type Z<T> = T extends infer U extends string ? U : never;
+			type W<T> = T extends Array<infer U extends string | number> ? U : never;
+		`)
+	})
+
+	t.Run("keyof/readonly do not consume Plus/Minus operands", func(t *testing.T) {
+		m := parseModuleTS(t, `
+			type keyof = number;
+			type readonly = number;
+			const a: any = 10;
+			export const r1 = a as keyof + 1;
+			export const r2 = a as readonly - 1;
+			export const r3 = a as keyof * 2;
+		`)
+		// Each initializer must be a BinaryExpr, not a bare Ident with dropped operator.
+		var binCount int
+		Inspect(m, func(n Node) bool {
+			if _, ok := n.(*BinaryExpr); ok {
+				binCount++
+			}
+			return true
+		})
+		assert.Equal(t, 3, binCount)
+
+		_, err := ParseModuleTS("badkeyof.ts", `type K = keyof + 1;`, Options{})
+		require.Error(t, err)
+		_, err = ParseModuleTS("badro.ts", `type R = readonly - 1;`, Options{})
+		require.Error(t, err)
+	})
+
+	t.Run("interface and object type literal get/set/readonly/abstract/new ASI", func(t *testing.T) {
+		parseModuleTS(t, `
+			interface I {
+				get
+				a: number
+				set
+				b: string
+				readonly
+				c: boolean
+				abstract
+				new(): void
+				new
+				(): void
+			}
+			type O = {
+				get
+				a: number
+				set
+				b: string
+			};
+		`)
+	})
+
+	t.Run("export type across newline before brace or star", func(t *testing.T) {
+		m := parseModuleTS(t, `
+			type A = number;
+			export type
+			{ A };
+			export type
+			* from "./m";
+			export type
+			* as NS from "./m2";
+		`)
+		assert.Empty(t, m.Exports)
+		assert.Empty(t, m.Requests)
+	})
 }

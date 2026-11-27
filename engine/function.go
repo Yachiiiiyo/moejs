@@ -101,40 +101,74 @@ func (fd *FunctionData) HomeObject() *Object {
 func (fd *FunctionData) Realm() *Realm { return fd.realm }
 
 // IsForeign reports whether v is a function, generator or async generator
-// whose code runs in another realm than r: a bytecode function another
-// realm created (including dynamic code from eval or the Function
-// constructors), or the generator of a call to one, reached directly or
-// through bound functions and proxy targets, or a callable proxy another
-// realm created, whose traps are that realm's code whatever its target.
-// That code's inline caches are bound in its own realm's table and its
-// prototype checks follow that realm's epoch, so calling or resuming it from
-// r gives wrong results or a Go panic; a host keeps the objects of a realm
-// inside it (engine-api.md, "One realm per value"). A revoked proxy of r has
-// no target and runs no code (using it is a TypeError), so it is not
-// foreign. IsForeign does not see a foreign function reached through an
-// object of another realm, the traps of a proxy that is not callable among
-// them.
+// whose code runs in another realm than r: a bytecode function, bound
+// function, data native or callable proxy another realm created (including
+// dynamic code from eval or the Function constructors), or the generator of a
+// call to one, reached directly or through bound function targets/this/args
+// and proxy targets. That code's inline caches are bound in its own realm's
+// table and its prototype checks follow that realm's epoch, so calling or
+// resuming it from r gives wrong results or a Go panic; a host keeps the
+// objects of a realm inside it (engine-api.md, "One realm per value"). A
+// revoked proxy of r has no target and runs no code (using it is a TypeError),
+// so it is not foreign. IsForeign does not see a foreign function reached
+// through a plain object of another realm, the traps of a proxy that is not
+// callable among them.
 func (r *Realm) IsForeign(v Value) bool {
 	if !v.IsObject() {
 		return false
 	}
-	// No call, so that a host checking its arguments pays little for the
-	// objects that are no code (comma-ok assertions do not call). The
-	// targets of bound functions and proxies are fixed at creation, so the
-	// walk ends.
+	// Fast iterative walk for the common case (single chain with no branching
+	// bound thisValue/args). Spills to an explicit worklist + seen set only
+	// when a bound function carries code-holding thisValue or args or exceeds
+	// 16 steps.
 	o := v.AsObject()
+	var work []*Object
+	var seen map[*Object]struct{}
+	steps := 0
 	for {
+		if seen != nil {
+			if _, ok := seen[o]; ok {
+				if len(work) == 0 {
+					return false
+				}
+				o = work[len(work)-1]
+				work = work[:len(work)-1]
+				continue
+			}
+			seen[o] = struct{}{}
+		} else if steps++; steps > 16 {
+			seen = make(map[*Object]struct{}, 32)
+			seen[o] = struct{}{}
+		}
 		var fd *FunctionData
 		switch o.class {
 		case ClassFunction:
 			fd, _ = o.rawInternal().(*FunctionData)
-			if fd != nil && fd.kind == FuncBound {
-				b, _ := fd.data.(*boundFunc)
-				if b == nil {
-					return false
+			if fd != nil {
+				switch fd.kind {
+				case FuncBound:
+					if fd.realm != nil && fd.realm != r {
+						return true
+					}
+					if b, _ := fd.data.(*boundFunc); b != nil {
+						if fd.thisValue.IsObject() && fd.thisValue.AsObject().HoldsCode() {
+							work = append(work, fd.thisValue.AsObject())
+						}
+						for _, arg := range b.args {
+							if arg.IsObject() && arg.AsObject().HoldsCode() {
+								work = append(work, arg.AsObject())
+							}
+						}
+						if b.target != nil {
+							o = b.target
+							continue
+						}
+					}
+				case FuncNativeData, FuncBytecode:
+					if fd.realm != nil && fd.realm != r {
+						return true
+					}
 				}
-				o = b.target
-				continue
 			}
 		case ClassProxy:
 			// A callable proxy's state hangs off its function payload; a
@@ -151,23 +185,30 @@ func (r *Realm) IsForeign(v Value) bool {
 			} else {
 				pd, _ = raw.(*proxyData)
 			}
-			if pd == nil || pd.target == nil {
-				return false
+			if pd != nil && pd.target != nil {
+				o = pd.target
+				continue
 			}
-			o = pd.target
-			continue
 		case ClassGenerator:
 			if g, _ := o.rawInternal().(*genFrame); g != nil {
 				fd = g.fd
+			}
+			if fd != nil && fd.kind == FuncBytecode && fd.realm != r && fd.realm != nil {
+				return true
 			}
 		case ClassAsyncGenerator:
 			if g, _ := o.rawInternal().(*asyncGenerator); g != nil {
 				fd = g.g.fd
 			}
-		default:
+			if fd != nil && fd.kind == FuncBytecode && fd.realm != r && fd.realm != nil {
+				return true
+			}
+		}
+		if len(work) == 0 {
 			return false
 		}
-		return fd != nil && fd.kind == FuncBytecode && fd.realm != r && fd.realm != nil
+		o = work[len(work)-1]
+		work = work[:len(work)-1]
 	}
 }
 
@@ -412,7 +453,10 @@ func (r *Realm) CallObject(fn *Object, this Value, args []Value) (Value, error) 
 	if r.callDepth == 0 && (r.jobsPending || r.hasOverrun()) {
 		err = r.endOutermost(err)
 	}
-	return res, err
+	if err != nil {
+		return Undefined(), err
+	}
+	return res, nil
 }
 
 // callOther calls the kinds outside the two hot dispatch arms (natives and
@@ -471,7 +515,10 @@ func (r *Realm) Construct(fn Value, args []Value, newTarget *Object) (Value, err
 	if r.callDepth == 0 && (r.jobsPending || r.hasOverrun()) {
 		err = r.endOutermost(err)
 	}
-	return res, err
+	if err != nil {
+		return Undefined(), err
+	}
+	return res, nil
 }
 
 // appendArgs concatenates a bound function's saved arguments with the

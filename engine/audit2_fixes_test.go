@@ -56,8 +56,10 @@ func TestDropJobs(t *testing.T) {
 }
 
 // IsForeign flags the functions and generators whose bytecode another realm
-// created, through bound functions and proxy targets, and the callable
-// proxies another realm created, whatever their target; natives, shared
+// created, through bound functions and proxy targets, bound functions and
+// data natives created by another realm (whose bound this/args or payload
+// may carry that realm's objects or bytecode), and the callable proxies
+// another realm created, whatever their target; plain natives, shared
 // intrinsics, primitives, object proxies, the realm's own revoked proxies
 // and module namespaces run anywhere.
 func TestIsForeign(t *testing.T) {
@@ -73,12 +75,12 @@ export const mpx = new Proxy(Math.max, {});
 const rv = Proxy.revocable(f, {}); rv.revoke();
 export const rvk = rv.proxy;`)
 	require.NoError(t, err)
-	for _, name := range []string{"f", "g", "ag", "bf", "bb", "it", "ait", "px", "ppx", "bpx", "gpx", "mpx", "rvk"} {
+	for _, name := range []string{"f", "g", "ag", "bf", "bb", "nb", "it", "ait", "px", "ppx", "bpx", "gpx", "mpx", "rvk"} {
 		v, _ := b.env.GetBindingValue(name)
 		require.True(t, a.r.IsForeign(v), name)
 		require.False(t, b.r.IsForeign(v), name)
 	}
-	for _, name := range []string{"nb", "max", "opx"} {
+	for _, name := range []string{"max", "opx"} {
 		v, _ := b.env.GetBindingValue(name)
 		require.False(t, a.r.IsForeign(v), name)
 	}

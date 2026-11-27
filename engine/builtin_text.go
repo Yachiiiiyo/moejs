@@ -200,6 +200,7 @@ func (r *Realm) utf8Length(s *String) (int, error) {
 	}
 	u, n := s.UTF16(), 0
 	for i := 0; i < len(u); {
+		start := i
 		stop := min(len(u), i+copyBytesChunk)
 		for ; i < stop; i++ {
 			switch c := u[i]; {
@@ -214,10 +215,8 @@ func (r *Realm) utf8Length(s *String) (int, error) {
 				n += 3
 			}
 		}
-		if i < len(u) {
-			if err := r.CheckInterrupt(); err != nil {
-				return 0, err
-			}
+		if err := r.checkBulkWork(int64(i - start)); err != nil {
+			return 0, err
 		}
 	}
 	return n, nil
@@ -225,34 +224,32 @@ func (r *Realm) utf8Length(s *String) (int, error) {
 
 // encodeUTF8 writes the UTF-8 encoding of s, lone surrogates as U+FFFD, to
 // dst up to the first code point that does not fit, and returns the code
-// units it read and the bytes it wrote. It honours the interrupt flag on
-// long strings.
+// units it read and the bytes it wrote. It honours the interrupt flag and step
+// budget on long strings.
 func (r *Realm) encodeUTF8(dst []byte, s *String) (read, written int, err error) {
 	if a, ok := s.ASCII(); ok {
 		n := min(len(a), len(dst))
 		for read < n {
 			end := min(n, read+copyBytesChunk)
-			copy(dst[read:end], a[read:end])
-			if read = end; read < n {
-				if err := r.CheckInterrupt(); err != nil {
-					return 0, 0, err
-				}
+			if err := r.checkBulkWork(int64(end - read)); err != nil {
+				return 0, 0, err
 			}
+			copy(dst[read:end], a[read:end])
+			read = end
 		}
 		return n, n, nil
 	}
 	u := s.UTF16()
 	for read < len(u) {
+		start := read
 		stop := min(len(u), read+copyBytesChunk)
 		i, w := encodeUTF16Units(dst[written:], u, read, stop)
 		read, written = i, written+w
+		if err := r.checkBulkWork(int64(read - start)); err != nil {
+			return 0, 0, err
+		}
 		if read < stop {
 			break // dst is full
-		}
-		if read < len(u) {
-			if err := r.CheckInterrupt(); err != nil {
-				return 0, 0, err
-			}
 		}
 	}
 	return read, written, nil
@@ -506,13 +503,12 @@ func (r *Realm) decodeUTF8(d *textDecoder, in []byte, stream bool) (*String, err
 		for n < len(in) {
 			end := min(len(in), n+copyBytesChunk)
 			p := asciiPrefix(in[n:end])
-			if n += p; n < end {
-				break
+			n += p
+			if err := r.checkBulkWork(int64(p)); err != nil {
+				return nil, err
 			}
-			if n < len(in) {
-				if err := r.CheckInterrupt(); err != nil {
-					return nil, err
-				}
+			if n < end {
+				break
 			}
 		}
 		if n > maxStringLength {
@@ -546,14 +542,13 @@ func (r *Realm) decodeUTF8(d *textDecoder, in []byte, stream bool) (*String, err
 	u, k := make([]uint16, nunits), n
 	for i := 0; i < n; {
 		end := min(n, i+copyBytesChunk)
+		if err := r.checkBulkWork(int64(end - i)); err != nil {
+			return nil, err
+		}
 		for j, b := range in[i:end] {
 			u[i+j] = uint16(b)
 		}
-		if i = end; i < n {
-			if err := r.CheckInterrupt(); err != nil {
-				return nil, err
-			}
-		}
+		i = end
 	}
 	invalid := func() error {
 		d.resetSequence()
@@ -563,6 +558,7 @@ func (r *Realm) decodeUTF8(d *textDecoder, in []byte, stream bool) (*String, err
 		return nil
 	}
 	for i := n; i < len(in); {
+		start := i
 		stop := min(len(in), i+copyBytesChunk, i+len(u)-k-3)
 		for i < stop {
 			b := in[i]
@@ -627,10 +623,8 @@ func (r *Realm) decodeUTF8(d *textDecoder, in []byte, stream bool) (*String, err
 		if k > maxStringLength+1 {
 			return nil, r.invalidStringLength()
 		}
-		if i < len(in) {
-			if err := r.CheckInterrupt(); err != nil {
-				return nil, err
-			}
+		if err := r.checkBulkWork(int64(i - start)); err != nil {
+			return nil, err
 		}
 	}
 	if !stream && d.needed != 0 {
@@ -654,11 +648,10 @@ func (r *Realm) decodeUTF8(d *textDecoder, in []byte, stream bool) (*String, err
 			for i := 0; i < len(u) && !wide; {
 				end := min(len(u), i+copyBytesChunk)
 				wide = slices.ContainsFunc(u[i:end], func(c uint16) bool { return c >= 0x80 })
-				if i = end; !wide && i < len(u) {
-					if err := r.CheckInterrupt(); err != nil {
-						return nil, err
-					}
+				if err := r.checkBulkWork(int64(end - i)); err != nil {
+					return nil, err
 				}
+				i = end
 			}
 		}
 	}
@@ -670,14 +663,13 @@ func (r *Realm) decodeUTF8(d *textDecoder, in []byte, stream bool) (*String, err
 		s, dst := newASCIIBuf(len(u))
 		for i := 0; i < len(u); {
 			end := min(len(u), i+copyBytesChunk)
+			if err := r.checkBulkWork(int64(end - i)); err != nil {
+				return nil, err
+			}
 			for j, c := range u[i:end] {
 				dst[i+j] = byte(c)
 			}
-			if i = end; i < len(u) {
-				if err := r.CheckInterrupt(); err != nil {
-					return nil, err
-				}
-			}
+			i = end
 		}
 		return s, nil
 	}

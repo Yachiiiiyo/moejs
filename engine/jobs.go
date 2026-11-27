@@ -100,11 +100,21 @@ func (r *Realm) endJob(err error) error {
 		return err
 	}
 	j.draining = true
-	defer func() { j.draining, r.jobsPending = false, j.pending() }()
+	r.callDepth++
+	defer func() {
+		r.callDepth--
+		j.draining, r.jobsPending = false, j.pending()
+	}()
 	for j.head < len(j.queue) {
 		if ierr := r.CheckInterrupt(); ierr != nil {
 			r.dropJobs(nil, ierr)
 			return ierr
+		}
+		if r.lazy != nil && r.lazy.stepMax > 0 {
+			if ierr := r.chargeStepAt(1, jobEntryFn(&j.queue[j.head])); ierr != nil {
+				r.dropJobs(nil, ierr)
+				return ierr
+			}
 		}
 		jb := j.queue[j.head]
 		j.queue[j.head] = job{}
@@ -159,6 +169,7 @@ func (r *Realm) DropJobs(err error) {
 	if r.callDepth != 0 || r.lazy == nil {
 		return
 	}
+	r.clearOverrun()
 	if s := r.lazy.json; s != nil {
 		s.keep(s.vals[:cap(s.vals)], s.keys[:cap(s.keys)])
 	}
@@ -168,6 +179,30 @@ func (r *Realm) DropJobs(err error) {
 	r.jobsPending = false
 	r.lazy.jobs.clearKept()
 	r.dropJobs(nil, err)
+}
+
+// jobEntryFn returns the primary JS function associated with jb for step-limit
+// stack trace attribution when a job boundary hits MaxSteps at nframes == 0.
+func jobEntryFn(jb *job) *Object {
+	if jb.reaction != nil {
+		if jb.rejected {
+			if jb.reaction.onRejected != nil {
+				return jb.reaction.onRejected
+			}
+		} else if jb.reaction.onFulfilled != nil {
+			return jb.reaction.onFulfilled
+		}
+		switch rx := jb.reaction.reactor.(type) {
+		case *asyncFunction:
+			return rx.g.fn
+		case *asyncGenerator:
+			return rx.g.fn
+		case *moduleInstance:
+			return rx.fn
+		}
+		return nil
+	}
+	return jb.fn
 }
 
 // drop discards the queued jobs, releasing a large queue as the end of a

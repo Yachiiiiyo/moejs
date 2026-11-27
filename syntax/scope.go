@@ -469,7 +469,13 @@ func (r *resolver) declareLexical(s *Scope, stmts []Stmt) {
 			r.importDecl(s, st)
 		case *ExportNamed:
 			if st.Source != nil {
-				r.request(st.Source)
+				req := r.request(st.Source)
+				if r.ts && len(st.Specs) == 0 {
+					if r.sideEffectReqs == nil {
+						r.sideEffectReqs = make(map[int]bool)
+					}
+					r.sideEffectReqs[req] = true
+				}
 			}
 		case *ExportAll:
 			r.request(st.Source)
@@ -740,7 +746,7 @@ func (r *resolver) stmt(s Stmt) {
 		for _, spec := range s.Specs {
 			b := r.module.Scope.Lookup(spec.Local.Name)
 			if b == nil {
-				if r.ts && r.module.tsTypeNames[spec.Local.Name] {
+				if r.ts && (r.module.tsTypeNames[spec.Local.Name] || r.module.tsAmbientNames[spec.Local.Name]) {
 					continue
 				}
 				r.fail(spec.Local.Pos, "Export '"+spec.Local.Name+"' is not defined")

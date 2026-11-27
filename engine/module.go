@@ -135,6 +135,19 @@ func (g *ModuleGraph) Records() []*bytecode.Function {
 	return out
 }
 
+// Codes returns the module templates instantiated by the graph, the entry first
+// (using each record's EarlyExports variant when one was selected during linking).
+func (g *ModuleGraph) Codes() []*bytecode.Function {
+	if g == nil {
+		return nil
+	}
+	out := make([]*bytecode.Function, len(g.records))
+	for i := range g.records {
+		out[i] = g.records[i].code
+	}
+	return out
+}
+
 // Exports returns the names of the entry's namespace, sorted by
 // strings.Compare: its exports, re-exported ones included, without the
 // names its star exports leave ambiguous.

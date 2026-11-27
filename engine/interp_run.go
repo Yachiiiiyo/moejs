@@ -249,6 +249,10 @@ func (r *Realm) run(fi int, fd *FunctionData, base int, env *Env, this Value, ca
 					regs[a] = Uint32Value(ad.length)
 					break
 				}
+				if o.class == ClassArray || o.class == ClassString {
+					regs[a] = o.exoticLen()
+					break
+				}
 				e := &r.ic[icBase+x>>16]
 				if o.shape == e.Shape && r.protoEpoch == e.Epoch {
 					if icCensus {
@@ -754,7 +758,7 @@ func (r *Realm) run(fi int, fd *FunctionData, base int, env *Env, this Value, ca
 		case bytecode.IterNext:
 			if it, pos := regs[a], regs[a+1]; it.IsObject() && pos.IsNumber() { // array fast mode
 				if ad, ok := it.AsObject().aux.(*ArrayData); ok {
-					if i := int(pos.AsNumber()); i < len(ad.elements) && i < int(ad.length) {
+					if i := int(pos.AsNumber()); uint(i) < uint(len(ad.elements)) && uint(i) < uint(ad.length) {
 						if v := ad.elements[i]; !v.IsHole() {
 							regs[a+1] = IntValue(i + 1)
 							regs[a+2] = v
@@ -787,8 +791,7 @@ func (r *Realm) run(fi int, fd *FunctionData, base int, env *Env, this Value, ca
 		case bytecode.ForInNext:
 			k, ok := forInNext(&regs[a], &regs[a+1], regs[a+2])
 			if !ok {
-				pc += int(int16(w >> 16))
-				break
+				goto jump
 			}
 			regs[a+3] = k
 		case bytecode.GetElemRef:
@@ -851,15 +854,12 @@ func (r *Realm) run(fi int, fd *FunctionData, base int, env *Env, this Value, ca
 					thrown = r.hostErrorValue(err)
 				}
 			}
-			h := findHandler(code.Handlers, uint32(ipc))
+			h, herr := r.findHandlerChecked(code.Handlers, ipc)
+			if herr != nil {
+				return Undefined(), herr
+			}
 			if h == nil {
-				if err == errThrown {
-					return Undefined(), &Exception{Value: thrown}
-				}
-				if _, ok := err.(*Exception); ok {
-					return Undefined(), err
-				}
-				return Undefined(), &Exception{Value: thrown}
+				return Undefined(), unhandledException(err, thrown)
 			}
 			for envDepth > int(h.StackDepth) {
 				env = env.parent
@@ -913,6 +913,35 @@ func (r *Realm) getElemRef(o, k Value) (Value, Value, error) {
 	}
 	res, err := r.getElemSlow(o, k)
 	return k, res, err
+}
+
+// findHandlerChecked returns the innermost handler covering ipc, charging a
+// back-edge step if the handler jumps backward (h.Handler <= ipc). Kept out
+// of line so (*Realm).run stays below Go's big-function IR node limit.
+//
+//go:noinline
+func (r *Realm) findHandlerChecked(handlers []bytecode.Handler, ipc int) (*bytecode.Handler, error) {
+	h := findHandler(handlers, uint32(ipc))
+	if h != nil && int(h.Handler) <= ipc {
+		if err := r.stepBackEdge(); err != nil {
+			return nil, err
+		}
+	}
+	return h, nil
+}
+
+// unhandledException turns an uncaught error/thrown pair into an *Exception.
+// Kept out of line so (*Realm).run stays below Go's big-function IR node limit.
+//
+//go:noinline
+func unhandledException(err error, thrown Value) error {
+	if err == errThrown {
+		return &Exception{Value: thrown}
+	}
+	if _, ok := err.(*Exception); ok {
+		return err
+	}
+	return &Exception{Value: thrown}
 }
 
 // findHandler returns the innermost handler row covering pc, or nil.

@@ -53,7 +53,7 @@ func (r *Realm) asyncIterOp(fd *FunctionData, base int, w uint32, pc int) (int, 
 			return pc, err
 		}
 		if ToBoolean(done) {
-			return pc + int(int16(w>>16)), nil
+			return r.jumpOff(pc, int(int16(w>>16)))
 		}
 		v, err := res.AsObject().Get(r, StringKey(AtomValue), res)
 		regs = st.stack[base:top:top]
@@ -62,7 +62,7 @@ func (r *Realm) asyncIterOp(fd *FunctionData, base int, w uint32, pc int) (int, 
 	case bytecode.AsyncIterClose:
 		it := regs[a]
 		if it.IsUndefined() {
-			return pc + int(int16(w>>16)), nil
+			return r.jumpOff(pc, int(int16(w>>16)))
 		}
 		regs[a] = Undefined()
 		m, err := r.GetMethod(it, returnKey)
@@ -70,7 +70,7 @@ func (r *Realm) asyncIterOp(fd *FunctionData, base int, w uint32, pc int) (int, 
 			return pc, err
 		}
 		if m.IsUndefined() {
-			return pc + int(int16(w>>16)), nil
+			return r.jumpOff(pc, int(int16(w>>16)))
 		}
 		res, err := r.Call(m, it, nil)
 		regs = st.stack[base:top:top]

@@ -33,19 +33,35 @@ func (e *StepLimitError) Is(target error) bool { return target == ErrStepLimit }
 // SetStepBudget installs n as the execution step budget and zeroes the step
 // counter and any recorded step overrun. A value <= 0 disables the budget.
 // When n <= 0 and no lazy state exists yet, SetStepBudget allocates nothing.
+// If an unconsumed step overrun is discarded, its stamped interrupt is also
+// cleared so the realm does not stay wedged.
 func (r *Realm) SetStepBudget(n int64) {
 	if n <= 0 {
-		if r.lazy != nil {
-			r.lazy.stepMax = 0
-			r.lazy.stepUsed = 0
-			r.lazy.stepOverrun = nil
+		if l := r.lazy; l != nil {
+			l.stepMax = 0
+			l.stepUsed = 0
+			if l.stepOverrun != nil {
+				l.stepOverrun = nil
+				if l.allocOverrun == nil {
+					seq := l.overrunSeq
+					l.overrunSeq = 0
+					r.ClearInterruptSeq(seq)
+				}
+			}
 		}
 		return
 	}
 	lz := r.lazyState()
 	lz.stepMax = n
 	lz.stepUsed = 0
-	lz.stepOverrun = nil
+	if lz.stepOverrun != nil {
+		lz.stepOverrun = nil
+		if lz.allocOverrun == nil {
+			seq := lz.overrunSeq
+			lz.overrunSeq = 0
+			r.ClearInterruptSeq(seq)
+		}
+	}
 }
 
 // MaxSteps returns the realm's active execution step budget (0 if unlimited).
@@ -107,18 +123,20 @@ func (r *Realm) chargeStepAt(n int64, entryFn *Object) error {
 	lz := r.lazy
 	if lz.stepOverrun != nil {
 		if r.interruptFlag.Load() == 0 {
-			r.Interrupt(lz.stepOverrun)
+			lz.overrunSeq = r.InterruptStamped(lz.stepOverrun)
 		}
-		return r.CheckInterrupt()
+		return &InterruptedError{Value: lz.stepOverrun}
 	}
 	if lz.allocOverrun != nil {
 		if r.interruptFlag.Load() == 0 {
-			r.Interrupt(lz.allocOverrun)
+			lz.overrunSeq = r.InterruptStamped(lz.allocOverrun)
 		}
-		return r.CheckInterrupt()
+		return &InterruptedError{Value: lz.allocOverrun}
 	}
 	if r.interruptFlag.Load() != 0 {
-		return r.CheckInterrupt()
+		if err := r.CheckInterrupt(); err != nil {
+			return err
+		}
 	}
 	used := lz.stepUsed
 	sum := used + n
@@ -137,8 +155,8 @@ func (r *Realm) chargeStepAt(n int64, entryFn *Object) error {
 	} else if entryFn != nil {
 		lim.Stack = r.captureEntryStack(entryFn)
 	}
-	r.Interrupt(lim)
-	return r.CheckInterrupt()
+	lz.overrunSeq = r.InterruptStamped(lim)
+	return &InterruptedError{Value: lim}
 }
 
 // captureEntryStack formats a single entry frame when a step limit overrun
@@ -166,6 +184,41 @@ func (r *Realm) captureEntryStack(fn *Object) string {
 	return r.stackFormat(r, frames[:])
 }
 
+// checkWork checks for a pending interrupt and, when a step budget is active,
+// charges steps execution steps. It is the shared periodic check for bulk
+// native loops and microtask/queue drains.
+func (r *Realm) checkWork(steps int64) error {
+	if err := r.CheckInterrupt(); err != nil {
+		return err
+	}
+	if lz := r.lazy; lz != nil && lz.stepMax > 0 && steps > 0 {
+		return r.chargeStepSlow(steps)
+	}
+	return nil
+}
+
+// checkBulkWork charges one step per interruptStride units of work (and checks
+// interrupts) for an O(n) bulk native operation whose inner loop is a single
+// runtime call. Zero overhead for n < interruptStride.
+func (r *Realm) checkBulkWork(n int64) error {
+	if n < interruptStride {
+		return nil
+	}
+	return r.checkWork(n / interruptStride)
+}
+
+// jumpOff advances pc by off, running stepBackEdge when off < 0 so backward
+// jumps on non-jump opcodes (IterNext, IterClose, AsyncIterResult,
+// AsyncIterClose, JmpWith) cannot bypass Interrupt or MaxSteps.
+func (r *Realm) jumpOff(pc, off int) (int, error) {
+	if off < 0 && (r.interruptFlag.Load() != 0 || (r.lazy != nil && r.lazy.stepMax > 0)) {
+		if err := r.stepBackEdge(); err != nil {
+			return pc, err
+		}
+	}
+	return pc + off, nil
+}
+
 // stepBackEdge checks for a pending interrupt and, when a step budget is
 // active, charges one step for a backward branch. Kept out of line so
 // (*Realm).run stays below the Go compiler's big-function IR node limit.
@@ -190,7 +243,7 @@ func (r *Realm) hasOverrun() bool {
 
 // ThrownValue returns the JavaScript value represented by err:
 //   - Undefined() if err == nil;
-//   - exc.Value if err is or wraps an *Exception;
+//   - exc.Value if err is or wraps an *Exception (Undefined() for typed-nil *Exception);
 //   - otherwise a new JS Error object whose message is err.Error() and which
 //     keeps err for Exception.Unwrap (matching how a NativeFunc returning a Go
 //     error converts it into a JS Error).
@@ -199,7 +252,10 @@ func (r *Realm) ThrownValue(err error) Value {
 		return Undefined()
 	}
 	var exc *Exception
-	if errors.As(err, &exc) && exc != nil {
+	if errors.As(err, &exc) {
+		if exc == nil {
+			return Undefined()
+		}
 		return exc.Value
 	}
 	return r.hostErrorValue(err)

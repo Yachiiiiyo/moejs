@@ -856,6 +856,9 @@ func repeatString(r *Realm, s *String, count int) (*String, error) {
 		return nil, err
 	}
 	if total <= 1<<16 {
+		if err := r.checkBulkWork(int64(total)); err != nil {
+			return nil, err
+		}
 		if f.kind == strASCII {
 			return asciiString(strings.Repeat(f.asciiStr(), count)), nil
 		}
@@ -867,11 +870,12 @@ func repeatString(r *Realm, s *String, count int) (*String, error) {
 		str := f.asciiStr()
 		b := make([]byte, 0, total)
 		for done := 0; done < count; done += chunk {
-			for range min(chunk, count-done) {
-				b = append(b, str...)
-			}
-			if err := r.CheckInterrupt(); err != nil {
+			n := min(chunk, count-done)
+			if err := r.checkWork(max(1, int64(n*f.Len())/interruptStride)); err != nil {
 				return nil, err
+			}
+			for range n {
+				b = append(b, str...)
 			}
 		}
 		return asciiString(bytesToString(b)), nil
@@ -879,11 +883,12 @@ func repeatString(r *Realm, s *String, count int) (*String, error) {
 	fu := f.utf16Slice()
 	u := make([]uint16, 0, total)
 	for done := 0; done < count; done += chunk {
-		for range min(chunk, count-done) {
-			u = append(u, fu...)
-		}
-		if err := r.CheckInterrupt(); err != nil {
+		n := min(chunk, count-done)
+		if err := r.checkWork(max(1, int64(n*f.Len())/interruptStride)); err != nil {
 			return nil, err
+		}
+		for range n {
+			u = append(u, fu...)
 		}
 	}
 	res := makeUTF16String(u)
@@ -1116,6 +1121,9 @@ func stringProtoSplit(r *Realm, this Value, args []Value) (Value, error) {
 		}
 		items := make([]Value, count)
 		for i := range items {
+			if err := interruptEvery(r, int64(i)); err != nil {
+				return Undefined(), err
+			}
 			items[i] = StringValue(charString(s.At(i)))
 		}
 		return ObjectValue(r.NewArrayFromSlice(items)), nil
@@ -1264,7 +1272,10 @@ func stringReplace(r *Realm, this Value, args []Value, all bool) (Value, error) 
 	sb.Grow(n + 16)
 	next := 0
 	pos := first
-	for pos >= 0 {
+	for k := int64(0); pos >= 0; k++ {
+		if err := interruptEvery(r, k); err != nil {
+			return Undefined(), err
+		}
 		writeSlice(&sb, s, next, pos)
 		if functional {
 			rv, err := r.Call(replaceValue, Undefined(), []Value{StringValue(search), IntValue(pos), StringValue(s)})

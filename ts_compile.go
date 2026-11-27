@@ -22,50 +22,7 @@ func CompileTS(name, source string) (*Module, error) {
 	if err != nil {
 		return nil, syntaxError(err)
 	}
-	m := &Module{name: name, code: code}
-	if len(mod.Requests) == 0 {
-		// Populate EarlyExports eagerly so that if Link places this import-free
-		// TS module into a cyclic graph, earlyExports() uses the TS-stripped
-		// variant rather than re-parsing TS source as plain JavaScript.
-		if tsNeedsEarlyVariant(mod) {
-			earlyMod, err := syntax.ParseModuleTS(name, source, syntax.Options{EarlyExports: true})
-			if err != nil {
-				return nil, syntaxError(err)
-			}
-			earlyCode, err := compiler.CompileModule(earlyMod)
-			if err != nil {
-				return nil, syntaxError(err)
-			}
-			m.early.Store(earlyCode)
-		} else {
-			m.early.Store(code)
-		}
-	}
-	return m, nil
-}
-
-// tsNeedsEarlyVariant reports whether compiling an import-free module with
-// Options.EarlyExports could add TDZ checks not already present in mod.
-func tsNeedsEarlyVariant(mod *syntax.Module) bool {
-	if mod.Scope == nil || len(mod.Exports) == 0 {
-		return false
-	}
-	hasExportedFunc := false
-	for _, e := range mod.Exports {
-		if e.Binding != nil && e.Binding.Kind == syntax.BindFunction {
-			hasExportedFunc = true
-			break
-		}
-	}
-	if !hasExportedFunc {
-		return false
-	}
-	for _, b := range mod.Scope.Bindings {
-		if b.Kind.IsLexical() && !b.NeedsTDZ {
-			return true
-		}
-	}
-	return false
+	return &Module{name: name, code: code, ts: true}, nil
 }
 
 // CompileScriptTS parses and compiles a TypeScript classic script using

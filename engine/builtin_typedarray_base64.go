@@ -185,17 +185,21 @@ func isBase64Space[C codeUnit](c C) bool {
 }
 
 // skipBase64Space implements SkipAsciiWhitespace(s, i), honouring the
-// interrupt flag on long runs.
+// interrupt flag and step budget on long runs.
 func skipBase64Space[C codeUnit](r *Realm, s []C, i int) (int, error) {
 	for {
+		start := i
 		stop := min(len(s), i+copyBytesChunk)
 		for i < stop && isBase64Space(s[i]) {
 			i++
 		}
 		if i < stop || i == len(s) {
+			if err := r.checkBulkWork(int64(i - start)); err != nil {
+				return 0, err
+			}
 			return i, nil
 		}
-		if err := r.CheckInterrupt(); err != nil {
+		if err := r.checkWork(copyBytesChunk / interruptStride); err != nil {
 			return 0, err
 		}
 	}
@@ -203,8 +207,8 @@ func skipBase64Space[C codeUnit](r *Realm, s []C, i int) (int, error) {
 
 // fromBase64 implements FromBase64(s, alphabet, h, len(dst)), decoding into
 // dst: it returns the code units read, the bytes written and false where
-// the spec's result has a SyntaxError. It honours the interrupt flag on
-// long inputs.
+// the spec's result has a SyntaxError. It honours the interrupt flag and step
+// budget on long inputs.
 func fromBase64[C codeUnit](r *Realm, dst []byte, s []C, url bool, h base64Handling) (read, written int, ok bool, err error) {
 	if len(dst) == 0 {
 		return 0, 0, true, nil
@@ -215,7 +219,8 @@ func fromBase64[C codeUnit](r *Realm, dst []byte, s []C, url bool, h base64Handl
 	}
 	var acc uint32 // the sextets of the chunk
 	n := 0         // their count, chunkLength
-	next := copyBytesChunk
+	lastCheck := 0
+	next := interruptStride
 	for i := 0; ; {
 		if i < len(s) && isBase64Space(s[i]) {
 			if i, err = skipBase64Space(r, s, i); err != nil {
@@ -223,10 +228,11 @@ func fromBase64[C codeUnit](r *Realm, dst []byte, s []C, url bool, h base64Handl
 			}
 		}
 		if i >= next {
-			if err := r.CheckInterrupt(); err != nil {
+			if err := r.checkWork(max(1, int64(i-lastCheck)/interruptStride)); err != nil {
 				return 0, 0, false, err
 			}
-			next = i + copyBytesChunk
+			lastCheck = i
+			next = i + interruptStride
 		}
 		if i == len(s) {
 			if n > 0 {
@@ -304,7 +310,8 @@ func finalBase64Chunk(dst []byte, acc uint32, n int) int {
 // interrupt flag on long inputs.
 func fromHex[C codeUnit](r *Realm, dst []byte, s []C) (read, written int, ok bool, err error) {
 	for read+1 < len(s) && written < len(dst) {
-		stop := min(len(dst), written+copyBytesChunk)
+		start := written
+		stop := min(len(dst), written+interruptStride)
 		for ; read+1 < len(s) && written < stop; read, written = read+2, written+1 {
 			var hi, lo uint8
 			if c := s[read]; c < 0x80 {
@@ -318,8 +325,10 @@ func fromHex[C codeUnit](r *Realm, dst []byte, s []C) (read, written int, ok boo
 			}
 			dst[written] = (hi-1)<<4 | (lo - 1)
 		}
-		if err := r.CheckInterrupt(); err != nil {
-			return 0, 0, false, err
+		if written-start >= interruptStride {
+			if err := r.checkWork(1); err != nil {
+				return 0, 0, false, err
+			}
 		}
 	}
 	return read, written, true, nil
@@ -511,11 +520,14 @@ func uint8ArrayToBase64(r *Realm, this Value, args []Value) (Value, error) {
 	}
 	s, dst := newASCIIBuf(n)
 	for len(src) > encodeChunk {
-		enc.Encode(dst, src[:encodeChunk])
-		dst, src = dst[encodeChunk/3*4:], src[encodeChunk:]
-		if err := r.CheckInterrupt(); err != nil {
+		if err := r.checkWork(encodeChunk / interruptStride); err != nil {
 			return Undefined(), err
 		}
+		enc.Encode(dst, src[:encodeChunk])
+		dst, src = dst[encodeChunk/3*4:], src[encodeChunk:]
+	}
+	if err := r.checkBulkWork(int64(len(src))); err != nil {
+		return Undefined(), err
 	}
 	enc.Encode(dst, src)
 	return StringValue(s), nil
@@ -537,11 +549,14 @@ func uint8ArrayToHex(r *Realm, this Value, args []Value) (Value, error) {
 	}
 	s, dst := newASCIIBuf(2 * len(src))
 	for len(src) > encodeChunk {
-		hex.Encode(dst, src[:encodeChunk])
-		dst, src = dst[2*encodeChunk:], src[encodeChunk:]
-		if err := r.CheckInterrupt(); err != nil {
+		if err := r.checkWork(encodeChunk / interruptStride); err != nil {
 			return Undefined(), err
 		}
+		hex.Encode(dst, src[:encodeChunk])
+		dst, src = dst[2*encodeChunk:], src[encodeChunk:]
+	}
+	if err := r.checkBulkWork(int64(len(src))); err != nil {
+		return Undefined(), err
 	}
 	hex.Encode(dst, src)
 	return StringValue(s), nil

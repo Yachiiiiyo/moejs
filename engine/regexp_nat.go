@@ -610,7 +610,9 @@ func (p *natProg) search(r *Realm, in *btInput, start int, sticky, wantCaps bool
 	}
 	m := r.natScratch()
 	m.r = r
-	m.budget = natCheckInterval
+	if m.budget <= 0 {
+		m.budget = natCheckInterval
+	}
 	if wordsNeeded > len(m.visited) {
 		if wordsNeeded > cap(m.visited) {
 			newCap := max(wordsNeeded, 64)
@@ -666,6 +668,9 @@ func (p *natProg) search(r *Realm, in *btInput, start int, sticky, wantCaps bool
 					}
 					idx := strings.Index(in.s[s:], p.firstLitASCII)
 					if idx < 0 {
+						if err := m.tick(in.n - s); err != nil {
+							return false, 0, 0, true, err
+						}
 						return false, 0, 0, true, nil
 					}
 					s += idx
@@ -683,6 +688,9 @@ func (p *natProg) search(r *Realm, in *btInput, start int, sticky, wantCaps bool
 						idx = indexUnits(in.u[s:], p.lits[p.firstLitOff:p.firstLitOff+p.firstLitLen])
 					}
 					if idx < 0 {
+						if err := m.tick(in.n - s); err != nil {
+							return false, 0, 0, true, err
+						}
 						return false, 0, 0, true, nil
 					}
 					s += idx
@@ -693,9 +701,15 @@ func (p *natProg) search(r *Realm, in *btInput, start int, sticky, wantCaps bool
 			} else if !in.wide && p.firstByte >= 0 {
 				idx := strings.IndexByte(in.s[s:], byte(p.firstByte))
 				if idx < 0 {
+					if err := m.tick(in.n - s); err != nil {
+						return false, 0, 0, true, err
+					}
 					return false, 0, 0, true, nil
 				}
 				s += idx
+				if err := m.tick(idx + 1); err != nil {
+					return false, 0, 0, true, err
+				}
 			} else if p.first >= 0 {
 				set := &p.sets[p.first]
 				from := s
@@ -728,6 +742,9 @@ func (p *natProg) search(r *Realm, in *btInput, start int, sticky, wantCaps bool
 			return false, 0, 0, true, err
 		}
 		if ok {
+			if err := m.tick(max(1, m.end-s)); err != nil {
+				return false, 0, 0, true, err
+			}
 			return true, s, m.end, true, nil
 		}
 		if sticky || p.anchored || s >= in.n {

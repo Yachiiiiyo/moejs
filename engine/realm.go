@@ -308,6 +308,10 @@ type realmLazy struct {
 	stepUsed      int64
 	stepOverrun   *StepLimitError
 	stepLimitHits int64
+	// overrunSeq is the InterruptStamped sequence number published for an
+	// active allocOverrun or stepOverrun so ClearInterruptSeq clears only the
+	// overrun's interrupt without clobbering a newer host interrupt.
+	overrunSeq int64
 }
 
 // lazyState returns the realm's rarely used state, creating it on first use.

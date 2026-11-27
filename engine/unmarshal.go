@@ -85,6 +85,9 @@ func (r *Realm) Unmarshal(v Value, target any) (complete bool, err error) {
 	// plain checks the bound before each container; the leaves after the
 	// last one count here.
 	if !d.plain(v, 0) || !d.within(0) {
+		if d.err != nil && r.callDepth == 0 && r.hasOverrun() {
+			return false, r.FinishOutermost(d.err)
+		}
 		return false, d.err
 	}
 	// The walk's copies of host placeholders count again; plain's bound
@@ -94,6 +97,9 @@ func (r *Realm) Unmarshal(v Value, target any) (complete bool, err error) {
 	// together.
 	d.size, d.nodes, d.left = 0, 0, 4096
 	ok := d.value(v, rv.Elem(), 0)
+	if d.err != nil && r.callDepth == 0 && r.hasOverrun() {
+		return false, r.FinishOutermost(d.err)
+	}
 	return ok && d.err == nil, d.err
 }
 
@@ -684,7 +690,9 @@ func (d *jsonDecoder) tick(n int) bool {
 func (d *jsonDecoder) checkpoint() bool {
 	d.left = 4096
 	if !d.togo { // ToGo observes no interrupt
-		d.err = d.r.CheckInterrupt()
+		d.err = d.r.checkWork(1)
+	} else if d.r.lazy != nil && d.r.lazy.stepMax > 0 {
+		d.err = d.r.chargeStepSlow(1)
 	}
 	if d.err == nil && d.r.resultMax > 0 && d.size > d.r.resultMax {
 		d.r.resultUsed = d.size

@@ -199,4 +199,83 @@ func TestAnalyzeCapabilities(t *testing.T) {
 		assert.Equal(t, []string{"console"}, a.GlobalsRead)
 		assert.Empty(t, a.GlobalsWritten)
 	})
+
+	// [P1-8] Sloppy function with direct eval must NOT set UsesWith when there is no `with` statement.
+	t.Run("sloppy_direct_eval_not_flagged_as_with", func(t *testing.T) {
+		fn := compileScript(t, `
+			function f() {
+				eval("var x = 1");
+				return x;
+			}
+		`)
+		require.NoError(t, bytecode.Verify(fn))
+		a := bytecode.Analyze(fn)
+		assert.True(t, a.UsesEval)
+		assert.False(t, a.UsesWith)
+	})
+
+	// [P1-9] Script top-level InitGlobal (let/const/class) and Extra.Globals (var/function/AnnexB).
+	t.Run("script_init_global_and_extra_globals", func(t *testing.T) {
+		fn1 := compileScript(t, `let a = 1; const b = 2; class C {}`)
+		require.NoError(t, bytecode.Verify(fn1))
+		a1 := bytecode.Analyze(fn1)
+		assert.Equal(t, []string{"C", "a", "b"}, a1.Globals)
+		assert.Equal(t, []string{"C", "a", "b"}, a1.GlobalsWritten)
+		assert.Empty(t, a1.GlobalsRead)
+
+		fn2 := compileScript(t, `let a = 1; console.log(a);`)
+		require.NoError(t, bytecode.Verify(fn2))
+		a2 := bytecode.Analyze(fn2)
+		assert.Equal(t, []string{"a", "console"}, a2.Globals)
+		assert.Equal(t, []string{"a", "console"}, a2.GlobalsRead)
+		assert.Equal(t, []string{"a"}, a2.GlobalsWritten)
+
+		fn3 := compileScript(t, `var leaked;`)
+		require.NoError(t, bytecode.Verify(fn3))
+		a3 := bytecode.Analyze(fn3)
+		assert.Equal(t, []string{"leaked"}, a3.Globals)
+		assert.Equal(t, []string{"leaked"}, a3.GlobalsWritten)
+		assert.Empty(t, a3.GlobalsRead)
+
+		fn4 := compileScript(t, `let eval = 1; const Function = 2;`)
+		require.NoError(t, bytecode.Verify(fn4))
+		a4 := bytecode.Analyze(fn4)
+		assert.True(t, a4.UsesEval)
+		assert.True(t, a4.UsesFunctionCtor)
+		assert.Equal(t, []string{"Function", "eval"}, a4.GlobalsWritten)
+	})
+}
+
+func TestAnalyzeAll(t *testing.T) {
+	assert.Equal(t, bytecode.Analysis{}, bytecode.AnalyzeAll(nil, nil))
+
+	dep := compileModule(t, `
+		export async function run(s) {
+			const re = /abc/g;
+			if (re.test(s)) {
+				return await import(s);
+			}
+			return eval(s) + new Function("return 1")() + depGlobal;
+		}
+	`)
+	entry := compileModule(t, `
+		export { run } from "./dep.js";
+		export const local = entryGlobal;
+	`)
+	require.NoError(t, bytecode.VerifyAll([]*bytecode.Function{entry, dep}))
+
+	a1 := bytecode.AnalyzeAll(entry, []*bytecode.Function{entry, dep})
+	a2 := bytecode.AnalyzeAll(entry, []*bytecode.Function{dep})
+	assert.Equal(t, a1, a2, "entry in all slice must be deduplicated")
+
+	assert.Equal(t, []string{"local"}, a1.Exports)
+	assert.Equal(t, []string{"./dep.js"}, a1.Imports)
+	assert.True(t, a1.UsesEval)
+	assert.True(t, a1.UsesFunctionCtor)
+	assert.True(t, a1.UsesDynamicImport)
+	assert.True(t, a1.UsesAsync)
+	assert.Equal(t, 1, a1.RegExpCount)
+	assert.Equal(t, 3, a1.FunctionCount) // entry + dep + run
+	assert.Contains(t, a1.GlobalsRead, "entryGlobal")
+	assert.Contains(t, a1.GlobalsRead, "depGlobal")
 }

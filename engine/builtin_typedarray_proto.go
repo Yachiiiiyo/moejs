@@ -181,11 +181,14 @@ func (r *Realm) moveBytes(data []byte, to, from, n int) error {
 		return r.copyBytes(data[to:to+n], data[from:from+n])
 	}
 	for n > copyBytesChunk {
-		n -= copyBytesChunk
-		copy(data[to+n:to+n+copyBytesChunk], data[from+n:from+n+copyBytesChunk])
-		if err := r.CheckInterrupt(); err != nil {
+		if err := r.checkWork(copyBytesChunk / interruptStride); err != nil {
 			return err
 		}
+		n -= copyBytesChunk
+		copy(data[to+n:to+n+copyBytesChunk], data[from+n:from+n+copyBytesChunk])
+	}
+	if err := r.checkBulkWork(int64(n)); err != nil {
+		return err
 	}
 	copy(data[to:to+n], data[from:from+n])
 	return nil
@@ -212,13 +215,13 @@ func (r *Realm) copyForward(dst *arrayBuffer, to int, src *arrayBuffer, from, n 
 func (r *Realm) fillPattern(b []byte, size int) error {
 	for filled := size; filled < len(b); {
 		c := min(filled, len(b)-filled, copyBytesChunk)
-		copy(b[filled:filled+c], b[:c])
-		filled += c
-		if c == copyBytesChunk {
-			if err := r.CheckInterrupt(); err != nil {
+		if c >= interruptStride {
+			if err := r.checkWork(int64(c) / interruptStride); err != nil {
 				return err
 			}
 		}
+		copy(b[filled:filled+c], b[:c])
+		filled += c
 	}
 	return nil
 }

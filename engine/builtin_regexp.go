@@ -237,6 +237,10 @@ type regexpState struct {
 	execShape *Shape // exec result: index, input, groups
 	subjects  [2]reSubject
 	subjNext  int32
+	// btBudget carries the remaining backtracking VM tick budget across calls
+	// so multi-match /g loops do not reset the budget to btCheckInterval on
+	// every short match.
+	btBudget int
 	// The last successful match, for the legacy statics (noteMatch,
 	// regexp_legacy.go): subject, program and where to match again.
 	lastAt int32
@@ -633,6 +637,13 @@ func (c *compiledRegExp) matchRE2(r *Realm, sub *reSubject, bytePos int, sticky 
 			return nil, err
 		}
 		m := re.FindSubmatchIndex(sub.text[bytePos:])
+		scanned := len(sub.text) - bytePos
+		if m != nil {
+			scanned = m[1]
+		}
+		if err := r.checkBulkWork(int64(scanned)); err != nil {
+			return nil, err
+		}
 		for i := range m {
 			if m[i] >= 0 {
 				m[i] += bytePos
@@ -657,6 +668,13 @@ func (c *compiledRegExp) matchRE2(r *Realm, sub *reSubject, bytePos int, sticky 
 		return nil, err
 	}
 	m := re.FindSubmatchIndex(sub.text[prev:])
+	scanned := len(sub.text) - prev
+	if m != nil {
+		scanned = m[1]
+	}
+	if err := r.checkBulkWork(int64(scanned)); err != nil {
+		return nil, err
+	}
 	if m == nil {
 		return nil, nil
 	}
@@ -726,13 +744,22 @@ func (c *compiledRegExp) findAll(r *Realm, sub *reSubject) ([][]int, error) {
 		if err != nil {
 			return nil, err
 		}
+		if err := r.checkBulkWork(int64(len(sub.text))); err != nil {
+			return nil, err
+		}
 		if r.allocMax > 0 {
 			per := int64(max(c.ngroups(), 1)*16 + 32)
 			if err := r.charge(per * int64(len(sub.text)+1)); err != nil {
 				return nil, err
 			}
 		}
-		return re.FindAllSubmatchIndex(sub.text, -1), nil
+		matches := re.FindAllSubmatchIndex(sub.text, -1)
+		if extra := int64(len(matches))/1024 - int64(len(sub.text))/interruptStride; extra > 0 {
+			if err := r.checkWork(extra); err != nil {
+				return nil, err
+			}
+		}
+		return matches, nil
 	}
 	var out [][]int
 	pos := 0
@@ -761,7 +788,7 @@ func (c *compiledRegExp) findAll(r *Realm, sub *reSubject) ([][]int, error) {
 			pos = m[1]
 		}
 		if len(out)&1023 == 0 {
-			if err := r.CheckInterrupt(); err != nil {
+			if err := r.checkWork(1); err != nil {
 				return nil, err
 			}
 		}
@@ -1322,11 +1349,26 @@ func regexpProtoTest(r *Realm, this Value, args []Value) (Value, error) {
 						return Undefined(), err
 					}
 					if !d.c.useBT(&sub) {
+						if err := r.CheckInterrupt(); err != nil {
+							return Undefined(), err
+						}
 						re, err := d.c.program()
 						if err != nil {
 							return Undefined(), err
 						}
-						ok = re.Match(sub.text)
+						if r.lazy != nil && r.lazy.stepMax > 0 && len(sub.text) >= interruptStride {
+							loc := re.FindIndex(sub.text)
+							scanned := len(sub.text)
+							if loc != nil {
+								ok = true
+								scanned = loc[1]
+							}
+							if err := r.checkBulkWork(int64(scanned)); err != nil {
+								return Undefined(), err
+							}
+						} else {
+							ok = re.Match(sub.text)
+						}
 					} else {
 						m, err := d.c.matchBT(r, &sub, sub.toByte(startPos), startPos == 0 && d.c.anchoredStart)
 						if err != nil {
@@ -1530,10 +1572,21 @@ func regexpMatch(r *Realm, rx *Object, d *RegExpData, s *String) (Value, error) 
 		}
 		var items []Value
 		last := 0
+		var scanned int64
 		for pos := 0; ; {
 			start, end, ok := d.c.simple.find(s, pos)
 			if !ok {
+				if err := r.checkBulkWork(scanned + int64(s.Len()-pos)); err != nil {
+					return Undefined(), err
+				}
 				break
+			}
+			scanned += int64(end - pos)
+			if steps := scanned / interruptStride; steps > 0 {
+				scanned %= interruptStride
+				if err := r.checkWork(steps); err != nil {
+					return Undefined(), err
+				}
 			}
 			var err error
 			if items, err = r.appendCharged(items, StringValue(s.Substring(start, end))); err != nil {
@@ -1541,7 +1594,7 @@ func regexpMatch(r *Realm, rx *Object, d *RegExpData, s *String) (Value, error) 
 			}
 			last, pos = start, end
 			if len(items)&1023 == 0 {
-				if err := r.CheckInterrupt(); err != nil {
+				if err := r.checkWork(1); err != nil {
 					return Undefined(), err
 				}
 			}
@@ -1625,7 +1678,12 @@ func regexpSplit(r *Realm, d *RegExpData, s *String, lim uint32) (Value, error) 
 	p := 0 // unit offset of the current piece start
 	q := 0 // byte offset of the next search
 	pb := 0
-	for q < sub.len() {
+	for iter := 0; q < sub.len(); iter++ {
+		if iter&1023 == 1023 {
+			if err := r.checkWork(1); err != nil {
+				return Undefined(), err
+			}
+		}
 		m, err := d.c.matchAt(r, &sub, q, false)
 		if err != nil {
 			return Undefined(), err
@@ -1662,11 +1720,6 @@ func regexpSplit(r *Realm, d *RegExpData, s *String, lim uint32) (Value, error) 
 		p = m[1]
 		pb = sub.toByte(p)
 		q = pb
-		if len(items)&1023 == 0 {
-			if err := r.CheckInterrupt(); err != nil {
-				return Undefined(), err
-			}
-		}
 	}
 	items, err := r.appendCharged(items, StringValue(s.Substring(p, size)))
 	if err != nil {
@@ -1706,6 +1759,9 @@ func regexpReplace(r *Realm, rx *Object, d *RegExpData, s *String, replaceValue 
 		}
 		if d.c.nat == nil && !functional && sub.ascii && !d.c.tr.minLen0 && !d.c.flags.sticky && len(sub.text) <= regexpUninterruptedLimit && !d.c.useBT(&sub) {
 			if err := r.CheckInterrupt(); err != nil {
+				return Undefined(), err
+			}
+			if err := r.checkBulkWork(int64(len(sub.text))); err != nil {
 				return Undefined(), err
 			}
 			if res, ok, err := regexpReplaceFast(r, d.c, &sub, tmpl); err != nil {
@@ -1759,7 +1815,12 @@ func regexpReplace(r *Realm, rx *Object, d *RegExpData, s *String, replaceValue 
 	if functional || ngroups > 0 || c.tr.hasNames {
 		captures = make([]Value, ngroups+1)
 	}
-	for _, m := range matches {
+	for mi, m := range matches {
+		if mi&1023 == 1023 {
+			if err := r.checkWork(1); err != nil {
+				return Undefined(), err
+			}
+		}
 		position := m[0]
 		if captures != nil {
 			captures[0] = StringValue(s.Substring(m[0], m[1]))
@@ -1838,6 +1899,9 @@ func (r *Realm) simpleReplace(rx *Object, d *RegExpData, s *String, replaceValue
 	}
 	start, end, ok := simple.find(s, 0)
 	if !ok {
+		if err := r.checkBulkWork(int64(s.Len())); err != nil {
+			return Undefined(), err
+		}
 		return StringValue(s), nil
 	}
 	if global {
@@ -1855,7 +1919,15 @@ func (r *Realm) simpleReplace(rx *Object, d *RegExpData, s *String, replaceValue
 	var sb StringBuilder
 	sb.growFor(s, s.Len()+16)
 	next := 0
+	var scanned int64
 	for n := 0; ; n++ {
+		scanned += int64(end - next)
+		if steps := scanned / interruptStride; steps > 0 {
+			scanned %= interruptStride
+			if err := r.checkWork(steps); err != nil {
+				return Undefined(), err
+			}
+		}
 		writeSlice(&sb, s, next, start)
 		if tmpl == nil {
 			rv, err := r.Call(replaceValue, Undefined(), []Value{StringValue(s.Substring(start, end)), IntValue(start), StringValue(s)})
@@ -1878,10 +1950,13 @@ func (r *Realm) simpleReplace(rx *Object, d *RegExpData, s *String, replaceValue
 			break
 		}
 		if start, end, ok = simple.find(s, end); !ok {
+			if err := r.checkBulkWork(scanned + int64(s.Len()-next)); err != nil {
+				return Undefined(), err
+			}
 			break
 		}
 		if n&1023 == 1023 {
-			if err := r.CheckInterrupt(); err != nil {
+			if err := r.checkWork(1); err != nil {
 				return Undefined(), err
 			}
 		}
@@ -1924,6 +1999,11 @@ func regexpReplaceFast(r *Realm, c *compiledRegExp, sub *reSubject, tmpl *String
 			n := 0
 			rest := sub.text
 			for len(rest) > 0 || n == 0 {
+				if n&1023 == 1023 {
+					if err := r.checkWork(1); err != nil {
+						return nil, false, err
+					}
+				}
 				loc := re.FindIndex(rest)
 				if loc == nil {
 					break
@@ -1967,6 +2047,11 @@ func regexpReplaceFast(r *Realm, c *compiledRegExp, sub *reSubject, tmpl *String
 	}
 	if len(b) > maxStringLength {
 		return nil, false, nil
+	}
+	if len(b) > len(sub.text) {
+		if err := r.checkBulkWork(int64(len(b) - len(sub.text))); err != nil {
+			return nil, false, err
+		}
 	}
 	return asciiString(bytesToString(b)), true, nil
 }

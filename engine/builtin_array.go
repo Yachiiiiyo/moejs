@@ -75,13 +75,7 @@ func interruptEvery(r *Realm, k int64) error {
 	if k&(interruptStride-1) != interruptStride-1 {
 		return nil
 	}
-	if err := r.CheckInterrupt(); err != nil {
-		return err
-	}
-	if r.lazy != nil && r.lazy.stepMax > 0 {
-		return r.chargeStepSlow(1)
-	}
-	return nil
+	return r.checkWork(1)
 }
 
 var commaString = asciiString(",")
@@ -461,6 +455,9 @@ func arrayOf(r *Realm, this Value, args []Value) (Value, error) {
 		return Undefined(), err
 	}
 	if usesList {
+		if err := r.checkBulkWork(n); err != nil {
+			return Undefined(), err
+		}
 		items, err := r.allocValues(len(args))
 		if err != nil {
 			return Undefined(), err
@@ -469,6 +466,9 @@ func arrayOf(r *Realm, this Value, args []Value) (Value, error) {
 		return ObjectValue(r.NewArrayFromSlice(items)), nil
 	}
 	for k, v := range args {
+		if err := interruptEvery(r, int64(k)); err != nil {
+			return Undefined(), err
+		}
 		if err := a.CreateDataPropertyOrThrow(r, indexKey(r, int64(k)), v); err != nil {
 			return Undefined(), err
 		}
@@ -485,6 +485,9 @@ func arrayOf(r *Realm, this Value, args []Value) (Value, error) {
 // place; the generic path also produces the strict-mode TypeErrors for
 // frozen arrays and read-only lengths.
 func arrayProtoPush(r *Realm, this Value, args []Value) (Value, error) {
+	if err := r.checkBulkWork(int64(len(args))); err != nil {
+		return Undefined(), err
+	}
 	if this.IsObject() {
 		o := this.AsObject()
 		if o.class == ClassArray && o.flags&flagShared == 0 {
@@ -545,6 +548,9 @@ func arrayProtoShift(r *Realm, this Value, args []Value) (Value, error) {
 		return Undefined(), setLength(r, o, 0)
 	}
 	if mutableArray(o) {
+		if err := r.checkBulkWork(n); err != nil {
+			return Undefined(), err
+		}
 		ad := o.arrayData()
 		first := ad.elements[0]
 		if first.IsHole() {
@@ -605,6 +611,9 @@ func arrayProtoUnshift(r *Realm, this Value, args []Value) (Value, error) {
 			return Undefined(), r.TypeError("Unshifting %d elements on an array-like of length %d is disallowed, as the total surpasses 2**53-1", argc, n)
 		}
 		if mutableArray(o) && n+argc <= math.MaxUint32 {
+			if err := r.checkBulkWork(n + argc); err != nil {
+				return Undefined(), err
+			}
 			ad := o.arrayData()
 			ne, err := r.growElements(ad.elements, int(n+argc))
 			if err != nil {
@@ -676,6 +685,9 @@ func arrayProtoSplice(r *Realm, this Value, args []Value) (Value, error) {
 	// The coercions above ran user code that may have resized the array;
 	// the in-place rewrite is only valid while n describes the storage.
 	if species == nil && mutableArray(o) && int64(len(o.arrayData().elements)) == n && newLen <= math.MaxUint32 {
+		if err := r.checkBulkWork(n + delCount + insertCount); err != nil {
+			return Undefined(), err
+		}
 		ad := o.arrayData()
 		if err := r.charge(int64(delCount) * allocValue); err != nil {
 			return Undefined(), err
@@ -781,7 +793,25 @@ func arrayProtoReverse(r *Realm, this Value, args []Value) (Value, error) {
 		return Undefined(), err
 	}
 	if mutableArray(o) {
-		slices.Reverse(o.arrayData().elements)
+		elems := o.arrayData().elements
+		if len(elems) <= concatDenseChunk {
+			if err := r.checkBulkWork(int64(len(elems))); err != nil {
+				return Undefined(), err
+			}
+			slices.Reverse(elems)
+		} else {
+			for lo, hi := 0, len(elems)-1; lo < hi; {
+				step := min((hi-lo+1)/2, concatDenseChunk)
+				if err := r.checkWork(max(1, int64(step)/interruptStride)); err != nil {
+					return Undefined(), err
+				}
+				for range step {
+					elems[lo], elems[hi] = elems[hi], elems[lo]
+					lo++
+					hi--
+				}
+			}
+		}
 		r.bumpEpoch(o)
 		return ObjectValue(o), nil
 	}
@@ -857,6 +887,9 @@ func arrayProtoFill(r *Realm, this Value, args []Value) (Value, error) {
 	if mutableArray(o) && final <= int64(len(o.arrayData().elements)) {
 		elems := o.arrayData().elements
 		for i := k; i < final; i++ {
+			if err := interruptEvery(r, i-k); err != nil {
+				return Undefined(), err
+			}
 			elems[i] = value
 		}
 		return ObjectValue(o), nil
@@ -919,6 +952,9 @@ func arrayProtoSort(r *Realm, this Value, args []Value) (Value, error) {
 	}
 	if mutableArray(o) && int64(len(o.arrayData().elements)) == n {
 		elems := o.arrayData().elements
+		if err := r.checkBulkWork(int64(len(elems))); err != nil {
+			return Undefined(), err
+		}
 		copy(elems, items)
 		for j := len(items); j < len(elems); j++ {
 			elems[j] = Hole()
@@ -928,6 +964,9 @@ func arrayProtoSort(r *Realm, this Value, args []Value) (Value, error) {
 		return ObjectValue(o), nil
 	}
 	for j, v := range items {
+		if err := interruptEvery(r, int64(j)); err != nil {
+			return Undefined(), err
+		}
 		if err := setIndex(r, o, int64(j), v); err != nil {
 			return Undefined(), err
 		}
@@ -949,7 +988,10 @@ func arrayProtoSort(r *Realm, this Value, args []Value) (Value, error) {
 // (computed once per element).
 func sortValues(r *Realm, items []Value, cmp Value) error {
 	live := 0
-	for _, v := range items {
+	for i, v := range items {
+		if err := interruptEvery(r, int64(i)); err != nil {
+			return err
+		}
 		if !v.IsUndefined() {
 			items[live] = v
 			live++
@@ -972,6 +1014,10 @@ func sortValues(r *Realm, items []Value, cmp Value) error {
 			return err
 		}
 		return mergeSort(vals, scratch, func(a, b Value) (int, error) {
+			steps++
+			if err := interruptEvery(r, steps); err != nil {
+				return 0, err
+			}
 			argv[0], argv[1] = a, b
 			res, err := r.CallObject(fn, Undefined(), argv)
 			if err != nil {
@@ -1126,6 +1172,9 @@ func arrayProtoSlice(r *Realm, this Value, args []Value) (Value, error) {
 	// A start/end valueOf may have shrunk the array: indices past the storage
 	// are holes now, which only the generic path reproduces.
 	if species == nil && plainArray(o) && k+count <= int64(len(o.arrayData().elements)) {
+		if err := r.checkBulkWork(count); err != nil {
+			return Undefined(), err
+		}
 		items, err := r.allocValues(int(count))
 		if err != nil {
 			return Undefined(), err
@@ -1221,6 +1270,9 @@ func arrayProtoConcat(r *Realm, this Value, args []Value) (Value, error) {
 			return Undefined(), r.RangeError("Invalid array length")
 		}
 		if total <= concatDenseChunk {
+			if err := r.checkBulkWork(total); err != nil {
+				return Undefined(), err
+			}
 			items, err := r.allocValuesCap(int(total))
 			if err != nil {
 				return Undefined(), err
@@ -1240,7 +1292,10 @@ func arrayProtoConcat(r *Realm, this Value, args []Value) (Value, error) {
 		}
 		// Large dense concat: when a budget is active, verify the exact total
 		// upfront before allocating; otherwise grow incrementally in chunks
-		// with interrupt checks rather than requesting a huge buffer at once.
+		// with interrupt and step checks rather than requesting a huge buffer at once.
+		if err := r.CheckInterrupt(); err != nil {
+			return Undefined(), err
+		}
 		var items []Value
 		if r.allocMax > 0 {
 			items, err = r.allocValuesCap(int(total))
@@ -1248,13 +1303,11 @@ func arrayProtoConcat(r *Realm, this Value, args []Value) (Value, error) {
 				return Undefined(), err
 			}
 		} else {
-			if err := r.CheckInterrupt(); err != nil {
-				return Undefined(), err
-			}
 			items = make([]Value, 0, concatDenseChunk)
 		}
+		var copied int64
 		for i := -1; i < len(args); i++ {
-			if err := r.CheckInterrupt(); err != nil {
+			if err := interruptEvery(r, int64(i+1)); err != nil {
 				return Undefined(), err
 			}
 			e := ObjectValue(o)
@@ -1265,16 +1318,19 @@ func arrayProtoConcat(r *Realm, this Value, args []Value) (Value, error) {
 				src := e.AsObject().arrayData().elements
 				for len(src) > 0 {
 					n := min(len(src), concatDenseChunk)
-					items = append(items, src[:n]...)
-					src = src[n:]
-					if len(src) > 0 {
-						if err := r.CheckInterrupt(); err != nil {
+					copied += int64(n)
+					if steps := copied / interruptStride; steps > 0 {
+						copied %= interruptStride
+						if err := r.checkWork(steps); err != nil {
 							return Undefined(), err
 						}
 					}
+					items = append(items, src[:n]...)
+					src = src[n:]
 				}
 			} else {
 				items = append(items, e)
+				copied++
 			}
 		}
 		return ObjectValue(r.NewArrayFromSlice(items)), nil
@@ -1371,7 +1427,11 @@ func arrayProtoJoin(r *Realm, this Value, args []Value) (Value, error) {
 		return StringValue(AtomEmpty), nil
 	}
 	if o.class == ClassArray && !Arg(args, 0).IsObject() {
-		if size, ok := primitiveElements(o); ok {
+		size, ok, err := primitiveElements(r, o)
+		if err != nil {
+			return Undefined(), err
+		}
+		if ok {
 			return join(r, o, args, size)
 		}
 	}
@@ -1389,28 +1449,31 @@ func joinMarked(r *Realm, o *Object, args []Value) (Value, error) {
 // length is a present primitive in the dense storage, so that joining o
 // reads no accessor and converts no object, and returns the joined length
 // of those strings and numbers (24 bytes for a number).
-func primitiveElements(o *Object) (int64, bool) {
+func primitiveElements(r *Realm, o *Object) (int64, bool, error) {
 	ad := o.arrayData()
 	n := int64(ad.length)
 	if n == 0 {
-		return 0, true
+		return 0, true, nil
 	}
 	o.materializeHost()
 	if n > int64(len(ad.elements)) {
-		return 0, false
+		return 0, false, nil
 	}
 	var size int64
-	for _, v := range ad.elements[:n] {
+	for i, v := range ad.elements[:n] {
+		if err := interruptEvery(r, int64(i)); err != nil {
+			return 0, false, err
+		}
 		switch {
 		case v.IsString():
 			size += int64(v.AsString().Len())
 		case v.IsNumber():
 			size += 24
 		case v.IsHole(), v.IsObject():
-			return 0, false
+			return 0, false, nil
 		}
 	}
-	return size, true
+	return size, true, nil
 }
 
 // join is Array.prototype.join after the cycle check; size is the joined
@@ -1432,7 +1495,10 @@ func join(r *Realm, o *Object, args []Value, size int64) (Value, error) {
 	var sb StringBuilder
 	if size < 0 && o.class == ClassArray {
 		size = 0
-		for _, v := range o.arrayData().elements {
+		for i, v := range o.arrayData().elements {
+			if err := interruptEvery(r, int64(i)); err != nil {
+				return Undefined(), err
+			}
 			switch {
 			case v.IsString():
 				size += int64(v.AsString().Len())

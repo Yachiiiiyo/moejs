@@ -29,12 +29,10 @@ func (p *parser) parseAssign(noIn bool) Expr {
 	case KwYield:
 		return p.parseYield(noIn)
 	case LParen:
-		if p.ts && p.isTSArrowHead(false) {
-			params, rest := p.parseTSArrowParams(false)
-			if p.eat(Colon) {
-				p.skipTSReturnType()
+		if p.ts {
+			if params, rest, ok := p.tryParseTSArrowHead(false); ok {
+				return p.parseArrowBody(start, params, rest, false, noIn)
 			}
-			return p.parseArrowBody(start, params, rest, false, noIn)
 		}
 		// A parenthesized arrow function is a whole AssignmentExpression;
 		// parsePrimary rejects one anywhere else. The nesting unit is the
@@ -47,47 +45,39 @@ func (p *parser) parseAssign(noIn bool) Expr {
 		}
 		lhs = p.parseConditionalFrom(x, start, noIn)
 	case Lt, Shl:
-		if p.ts && p.isTSGenericArrow() {
-			p.skipTSTypeParams()
-			params, rest := p.parseTSArrowParams(false)
-			if p.eat(Colon) {
-				p.skipTSReturnType()
+		if p.ts {
+			if params, rest, ok := p.tryParseTSGenericArrow(false); ok {
+				return p.parseArrowBody(start, params, rest, false, noIn)
 			}
-			return p.parseArrowBody(start, params, rest, false, noIn)
 		}
 		lhs = p.parseConditional(noIn)
 	case Identifier:
 		if p.isIdent("async") {
-			tok, nl, _ := p.peek()
+			tok, nl, val := p.peek()
 			if tok == Identifier && !nl {
-				// async x => body
-				p.next()
-				param := p.parseBindingIdent()
-				if p.tok != Arrow || p.nlBefore {
-					p.unexpected()
+				if !p.ts || (val != "as" && val != "satisfies") || p.isTSAsyncSingleParamArrow() {
+					// async x => body
+					p.next()
+					param := p.parseBindingIdent()
+					if p.tok != Arrow || p.nlBefore {
+						p.unexpected()
+					}
+					if param.Name == "await" {
+						p.fail(param.Pos, "Unexpected reserved word")
+					}
+					return p.parseArrowBody(start, []Pattern{param}, nil, true, noIn)
 				}
-				if param.Name == "await" {
-					p.fail(param.Pos, "Unexpected reserved word")
-				}
-				return p.parseArrowBody(start, []Pattern{param}, nil, true, noIn)
 			}
 			if p.ts && !nl {
-				if (tok == Lt || tok == Shl) && p.isTSAsyncGenericArrow() {
-					p.next() // consume `async`
-					p.skipTSTypeParams()
-					params, rest := p.parseTSArrowParams(true)
-					if p.eat(Colon) {
-						p.skipTSReturnType()
+				if tok == Lt || tok == Shl {
+					if params, rest, ok := p.tryParseTSGenericArrow(true); ok {
+						return p.parseArrowBody(start, params, rest, true, noIn)
 					}
-					return p.parseArrowBody(start, params, rest, true, noIn)
 				}
-				if tok == LParen && p.isTSArrowHead(true) {
-					p.next() // consume `async`
-					params, rest := p.parseTSArrowParams(true)
-					if p.eat(Colon) {
-						p.skipTSReturnType()
+				if tok == LParen {
+					if params, rest, ok := p.tryParseTSArrowHead(true); ok {
+						return p.parseArrowBody(start, params, rest, true, noIn)
 					}
-					return p.parseArrowBody(start, params, rest, true, noIn)
 				}
 			}
 		}
@@ -314,6 +304,7 @@ func (p *parser) parseBinaryRest(left Expr, start, minPrec int, noIn bool) Expr 
 			} else {
 				p.skipTSType()
 			}
+			p.markTSWrapped(left)
 			continue
 		}
 		op := p.tok
@@ -395,7 +386,9 @@ func (p *parser) parseUnary() Expr {
 				p.skipTSType()
 			}
 			p.expectTSGt()
-			return p.parseUnary()
+			x := p.parseUnary()
+			p.markTSWrapped(x)
+			return x
 		}
 	}
 	x := p.parseLeftHandSide()
@@ -534,6 +527,7 @@ func (p *parser) parseCallTail(x Expr, start int, allowCall bool) Expr {
 				return x
 			}
 			p.next()
+			p.markTSWrapped(x)
 		case Lt, Shl:
 			if !p.ts || !p.tryTSCallTypeArgs(allowCall) {
 				if inChain {
@@ -541,6 +535,7 @@ func (p *parser) parseCallTail(x Expr, start int, allowCall bool) Expr {
 				}
 				return x
 			}
+			p.markTSWrapped(x)
 		default:
 			if inChain {
 				return &OptChain{Span{start, p.prevEnd}, x}
@@ -964,6 +959,21 @@ func (p *parser) isParenthesized(x Expr) bool {
 	return ok
 }
 
+// markTSWrapped records that x was stripped of a TypeScript assertion or
+// instantiation wrapper (`as`, `satisfies`, `<T>`, `!`, `<T>`), so it cannot
+// serve as an assignment target or arrow parameter.
+func (p *parser) markTSWrapped(x Expr) {
+	if p.tsWrapped == nil {
+		p.tsWrapped = make(map[Expr]struct{})
+	}
+	p.tsWrapped[x] = struct{}{}
+}
+
+func (p *parser) isTSWrapped(x Expr) bool {
+	_, ok := p.tsWrapped[x]
+	return ok
+}
+
 // ---- Assignment targets and cover grammar -----------------------------------
 
 // toSimpleTarget checks that x is an identifier or member expression, or a
@@ -975,6 +985,10 @@ func (p *parser) isParenthesized(x Expr) bool {
 // error. A super call stays an early error, and so do an optional chain, a
 // tagged template, a logical assignment and a destructuring target.
 func (p *parser) toSimpleTarget(x Expr, msg string) Pattern {
+	if p.isTSWrapped(x) {
+		pos, _ := x.Range()
+		p.fail(pos, msg)
+	}
 	switch t := x.(type) {
 	case *Ident:
 		p.checkBindingName(t)
@@ -994,6 +1008,10 @@ func (p *parser) toSimpleTarget(x Expr, msg string) Pattern {
 // toAssignTarget converts the left operand of `=` (or a for-in/of head) into
 // an assignment target, applying the destructuring cover grammar.
 func (p *parser) toAssignTarget(x Expr, msg string) Pattern {
+	if p.isTSWrapped(x) {
+		pos, _ := x.Range()
+		p.fail(pos, msg)
+	}
 	switch t := x.(type) {
 	case *Ident, *MemberExpr, *CallExpr:
 		return p.toSimpleTarget(x, msg)
@@ -1017,6 +1035,10 @@ func (p *parser) toParam(x Expr) Pattern {
 	if p.isParenthesized(x) {
 		pos, _ := x.Range()
 		p.fail(pos, "Invalid destructuring assignment target")
+	}
+	if p.isTSWrapped(x) {
+		pos, _ := x.Range()
+		p.fail(pos, "Malformed arrow function parameter list")
 	}
 	switch t := x.(type) {
 	case *Ident:
@@ -1062,6 +1084,10 @@ func (p *parser) argsToParams(args []Expr) (params []Pattern, rest Pattern) {
 // toBindingPattern re-validates an assignment pattern for use as a binding
 // pattern (arrow parameters): member expressions are not allowed.
 func (p *parser) toBindingPattern(pat Pattern) Pattern {
+	if x, ok := pat.(Expr); ok && p.isTSWrapped(x) {
+		pos, _ := x.Range()
+		p.fail(pos, "Invalid destructuring assignment target")
+	}
 	switch t := pat.(type) {
 	case *Ident:
 		if p.isParenthesized(t) {
@@ -1096,6 +1122,10 @@ func (p *parser) toBindingPattern(pat Pattern) Pattern {
 
 // elemToPattern converts a destructuring element expression to a pattern.
 func (p *parser) elemToPattern(x Expr, binding bool) Pattern {
+	if p.isTSWrapped(x) {
+		pos, _ := x.Range()
+		p.fail(pos, "Invalid destructuring assignment target")
+	}
 	switch t := x.(type) {
 	case *AssignExpr:
 		if _, call := t.Target.(*CallExpr); call || t.Op != Assign || p.isParenthesized(t) {

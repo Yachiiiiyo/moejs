@@ -374,8 +374,8 @@ func (r *Realm) runModuleBody(m *moduleInstance) (Value, error) {
 			m.ran = state != PromiseRejected
 		}
 	}
-	if r.callDepth == 0 && r.jobsPending {
-		err = r.endJob(err)
+	if r.callDepth == 0 && (r.jobsPending || r.hasOverrun()) {
+		err = r.endOutermost(err)
 	}
 	return res, err
 }
@@ -385,6 +385,11 @@ func (r *Realm) runModuleBody(m *moduleInstance) (Value, error) {
 func (r *Realm) enterModuleFrame(fn *Object) (Value, error) {
 	if r.interruptFlag.Load() != 0 {
 		return Undefined(), r.interruptError()
+	}
+	if r.lazy != nil && r.lazy.stepMax > 0 {
+		if err := r.chargeStepFrame(fn); err != nil {
+			return Undefined(), err
+		}
 	}
 	fd := fn.funcData()
 	code := fd.code

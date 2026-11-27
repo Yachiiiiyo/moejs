@@ -40,14 +40,17 @@ func (r *Realm) copyStorage(o *Object, n int64) (*arrayObject, []Value, error) {
 
 // appendDense appends src with holes read as undefined; only valid when o
 // is a plainArray, so a hole has nothing behind it on the prototype chain.
-func appendDense(dst, src []Value) []Value {
-	for _, v := range src {
+func appendDense(r *Realm, dst, src []Value) ([]Value, error) {
+	for i, v := range src {
+		if err := interruptEvery(r, int64(i)); err != nil {
+			return nil, err
+		}
 		if v.IsHole() {
 			v = Undefined()
 		}
 		dst = append(dst, v)
 	}
-	return dst
+	return dst, nil
 }
 
 // appendRead appends Get(O, k) for k in [from, to).
@@ -91,6 +94,9 @@ func arrayProtoCopyWithin(r *Realm, this Value, args []Value) (Value, error) {
 	// The coercions above ran user code that may have resized the array.
 	// A hole copies as a hole, which is the spec's DeletePropertyOrThrow.
 	if mutableArray(o) && int64(len(o.arrayData().elements)) == n {
+		if err := r.checkBulkWork(count); err != nil {
+			return Undefined(), err
+		}
 		elems := o.arrayData().elements
 		copy(elems[to:to+count], elems[from:from+count])
 		r.bumpEpoch(o)
@@ -139,6 +145,9 @@ func arrayProtoToReversed(r *Realm, this Value, args []Value) (Value, error) {
 	if plainArray(o) {
 		elems := o.arrayData().elements
 		for k := n - 1; k >= 0; k-- {
+			if err := interruptEvery(r, n-1-k); err != nil {
+				return Undefined(), err
+			}
 			v := elems[k]
 			if v.IsHole() {
 				v = Undefined()
@@ -179,7 +188,9 @@ func arrayProtoToSorted(r *Realm, this Value, args []Value) (Value, error) {
 		return Undefined(), err
 	}
 	if plainArray(o) {
-		items = appendDense(items, o.arrayData().elements)
+		if items, err = appendDense(r, items, o.arrayData().elements); err != nil {
+			return Undefined(), err
+		}
 	} else if items, err = appendRead(r, items, o, 0, n); err != nil {
 		return Undefined(), err
 	}
@@ -229,9 +240,13 @@ func arrayProtoToSpliced(r *Realm, this Value, args []Value) (Value, error) {
 	// describe the storage.
 	if plainArray(o) && int64(len(o.arrayData().elements)) == n {
 		elems := o.arrayData().elements
-		items = appendDense(items, elems[:start])
+		if items, err = appendDense(r, items, elems[:start]); err != nil {
+			return Undefined(), err
+		}
 		items = append(items, inserted...)
-		items = appendDense(items, elems[start+skip:])
+		if items, err = appendDense(r, items, elems[start+skip:]); err != nil {
+			return Undefined(), err
+		}
 	} else {
 		if items, err = appendRead(r, items, o, 0, start); err != nil {
 			return Undefined(), err
@@ -270,7 +285,9 @@ func arrayProtoWith(r *Realm, this Value, args []Value) (Value, error) {
 		return Undefined(), err
 	}
 	if plainArray(o) && int64(len(o.arrayData().elements)) == n {
-		items = appendDense(items, o.arrayData().elements)
+		if items, err = appendDense(r, items, o.arrayData().elements); err != nil {
+			return Undefined(), err
+		}
 		items[idx] = value
 		return ObjectValue(r.initArray(ao, items, uint32(n))), nil
 	}

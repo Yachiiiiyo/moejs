@@ -1121,7 +1121,10 @@ func (r *Realm) setIntegrityLevel(o *Object, frozen bool) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	for _, k := range keys {
+	for i, k := range keys {
+		if err := interruptEvery(r, int64(i)); err != nil {
+			return false, err
+		}
 		var d PropertyDescriptor
 		d.SetConfigurable(false)
 		if frozen {
@@ -1154,7 +1157,10 @@ func (r *Realm) testIntegrityLevel(o *Object, frozen bool) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	for _, k := range keys {
+	for i, k := range keys {
+		if err := interruptEvery(r, int64(i)); err != nil {
+			return false, err
+		}
 		d, found, err := r.getOwnProperty(o, k)
 		if err != nil {
 			return false, err
@@ -1174,10 +1180,10 @@ func (r *Realm) testIntegrityLevel(o *Object, frozen bool) (bool, error) {
 // says it is an array, else a map of the keys of
 // EnumerableOwnProperties(key) and their [[Get]] values. A throwing trap,
 // or a revoked proxy, fails a strict export; a lenient one exports nil for
-// the proxy.
+// the proxy (interrupts always abort).
 func (r *Realm) proxyToGo(o *Object, v Value, st *toGoState) (any, error) {
 	fail := func(err error) (any, error) {
-		if st.strict {
+		if st.strict || isInterrupted(err) {
 			return nil, err
 		}
 		return nil, nil
@@ -1224,10 +1230,13 @@ func (r *Realm) proxyToGo(o *Object, v Value, st *toGoState) (any, error) {
 	}
 	out := make(map[string]any, len(keys))
 	st.add(o, out)
-	for _, k := range keys {
+	for i, k := range keys {
+		if err := interruptEvery(r, int64(i)); err != nil {
+			return nil, err
+		}
 		ev, err := r.proxyGet(o, k, v)
 		if err != nil {
-			if st.strict {
+			if st.strict || isInterrupted(err) {
 				return nil, err
 			}
 			ev = Undefined()
@@ -1246,7 +1255,10 @@ func (r *Realm) copyProxyDataProps(target, from *Object, excl []PropertyKey) err
 	if err != nil {
 		return err
 	}
-	for _, k := range keys {
+	for i, k := range keys {
+		if err := interruptEvery(r, int64(i)); err != nil {
+			return err
+		}
 		if slices.Contains(excl, k) {
 			continue
 		}

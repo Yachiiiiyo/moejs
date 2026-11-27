@@ -160,6 +160,9 @@ func objectKeys(r *Realm, this Value, args []Value) (Value, error) {
 		props := o.shape.Props()
 		n := 0
 		for i := range props {
+			if err := interruptEvery(r, int64(i)); err != nil {
+				return Undefined(), err
+			}
 			if props[i].attrs&attrEnumerable != 0 && props[i].key.IsString() {
 				n++
 			}
@@ -170,6 +173,9 @@ func objectKeys(r *Realm, this Value, args []Value) (Value, error) {
 		}
 		n = 0
 		for i := range props {
+			if err := interruptEvery(r, int64(i)); err != nil {
+				return Undefined(), err
+			}
 			if props[i].attrs&attrEnumerable != 0 && props[i].key.IsString() {
 				items[n] = props[i].key.Value()
 				n++
@@ -186,6 +192,9 @@ func objectKeys(r *Realm, this Value, args []Value) (Value, error) {
 		return Undefined(), err
 	}
 	for i, k := range keys {
+		if err := interruptEvery(r, int64(i)); err != nil {
+			return Undefined(), err
+		}
 		items[i] = StringValue(k.ToJSString(r))
 	}
 	return ObjectValue(r.initArray(ao, items, uint32(len(keys)))), nil
@@ -229,7 +238,10 @@ func enumerableOwnProperties(r *Realm, v Value, entries bool) (Value, error) {
 		}
 	}
 	self := ObjectValue(o)
-	for _, k := range keys {
+	for i, k := range keys {
+		if err := interruptEvery(r, int64(i)); err != nil {
+			return Undefined(), err
+		}
 		var val Value
 		if proxy {
 			// The descriptor and the value of each key are read in turn.
@@ -295,12 +307,19 @@ func objectAssign(r *Realm, this Value, args []Value) (Value, error) {
 func assignProperties(r *Realm, to, from *Object) error {
 	if hasOnlyShapeProps(from) {
 		props := from.shape.Props()
-		if to.flags&(flagDict|flagShared) == 0 && to.class != ClassProxy {
+		// A ClassArray host node keeps its boxed Go slice in slotPtr while
+		// slotCap == 0; reserving slots eagerly would clobber slotPtr even if
+		// from has only non-enumerable properties and nothing is copied.
+		if to.flags&(flagDict|flagShared) == 0 && to.class != ClassProxy &&
+			!(to.class == ClassArray && to.flags&flagHostNode != 0 && to.slotCap == 0) {
 			to.ReserveSlots(r, len(props))
 		}
 		// [[OwnPropertyKeys]] order: strings in creation order, then symbols.
 		symbols := false
 		for i := range props {
+			if err := interruptEvery(r, int64(i)); err != nil {
+				return err
+			}
 			if props[i].key.IsSymbol() {
 				symbols = true
 				continue
@@ -310,6 +329,9 @@ func assignProperties(r *Realm, to, from *Object) error {
 			}
 		}
 		for i := 0; symbols && i < len(props); i++ {
+			if err := interruptEvery(r, int64(i)); err != nil {
+				return err
+			}
 			if !props[i].key.IsSymbol() {
 				continue
 			}
@@ -326,7 +348,10 @@ func assignProperties(r *Realm, to, from *Object) error {
 	if err != nil {
 		return err
 	}
-	for _, k := range keys {
+	for i, k := range keys {
+		if err := interruptEvery(r, int64(i)); err != nil {
+			return err
+		}
 		if err := assignProperty(r, to, from, k); err != nil {
 			return err
 		}
@@ -341,7 +366,10 @@ func assignProxyProperties(r *Realm, to, from *Object) error {
 	if err != nil {
 		return err
 	}
-	for _, k := range keys {
+	for i, k := range keys {
+		if err := interruptEvery(r, int64(i)); err != nil {
+			return err
+		}
 		d, ok, err := r.proxyGetOwnProperty(from, k)
 		if err != nil {
 			return err
@@ -548,7 +576,10 @@ func (r *Realm) objectDefineProperties(o *Object, properties Value) error {
 		desc PropertyDescriptor
 	}
 	list := make([]pending, 0, len(keys))
-	for _, k := range keys {
+	for i, k := range keys {
+		if err := interruptEvery(r, int64(i)); err != nil {
+			return err
+		}
 		if enum, err := r.isOwnEnumerable(props, k); err != nil {
 			return err
 		} else if !enum {
@@ -564,7 +595,10 @@ func (r *Realm) objectDefineProperties(o *Object, properties Value) error {
 		}
 		list = append(list, pending{k, desc})
 	}
-	for _, p := range list {
+	for i, p := range list {
+		if err := interruptEvery(r, int64(i)); err != nil {
+			return err
+		}
 		if err := o.DefinePropertyOrThrow(r, p.key, p.desc); err != nil {
 			return err
 		}
@@ -693,7 +727,10 @@ func objectGetOwnPropertyDescriptors(r *Realm, this Value, args []Value) (Value,
 		return Undefined(), err
 	}
 	res := r.NewObjectCap(len(keys))
-	for _, k := range keys {
+	for i, k := range keys {
+		if err := interruptEvery(r, int64(i)); err != nil {
+			return Undefined(), err
+		}
 		d, ok, err := r.getOwnProperty(o, k)
 		if err != nil {
 			return Undefined(), err
@@ -756,7 +793,10 @@ func objectGetOwnPropertySymbols(r *Realm, this Value, args []Value) (Value, err
 		return Undefined(), err
 	}
 	var items []Value
-	for _, k := range keys {
+	for i, k := range keys {
+		if err := interruptEvery(r, int64(i)); err != nil {
+			return Undefined(), err
+		}
 		if !k.IsSymbol() {
 			continue
 		}
@@ -781,7 +821,10 @@ func objectGetOwnPropertyNames(r *Realm, this Value, args []Value) (Value, error
 	if err != nil {
 		return Undefined(), err
 	}
-	for _, k := range keys {
+	for i, k := range keys {
+		if err := interruptEvery(r, int64(i)); err != nil {
+			return Undefined(), err
+		}
 		if k.IsSymbol() {
 			continue
 		}
@@ -856,6 +899,9 @@ func objectGroupBy(r *Realm, this Value, args []Value) (Value, error) {
 	}
 	obj := r.NewObjectWithProto(nil)
 	for i, key := range keys {
+		if err := interruptEvery(r, int64(i)); err != nil {
+			return Undefined(), err
+		}
 		if err := obj.CreateDataPropertyOrThrow(r, key, ObjectValue(r.NewArrayFromSlice(lists[i]))); err != nil {
 			return Undefined(), err
 		}

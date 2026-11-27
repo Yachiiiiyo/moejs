@@ -269,7 +269,7 @@ func (p *jsonParser) unexpected() error {
 func (p *jsonParser) value() (Value, error) {
 	p.work++
 	if p.work&4095 == 0 {
-		if err := p.r.CheckInterrupt(); err != nil {
+		if err := p.r.checkWork(1); err != nil {
 			return Undefined(), err
 		}
 	}
@@ -711,6 +711,9 @@ func (r *Realm) buildJSONObject(keys []PropertyKey, vals []Value) (*Object, erro
 	if hasIndex || len(keys) > maxShapeProps {
 		o := r.NewObject()
 		for i, k := range keys {
+			if err := interruptEvery(r, int64(i)); err != nil {
+				return nil, err
+			}
 			o.addProp(r, k, propCell{value: vals[i], attrs: attrDefault})
 			if r.allocMax > 0 && r.Interrupted() {
 				return nil, r.CheckInterrupt()
@@ -1268,12 +1271,12 @@ func (js *jsonStringifier) boundOutput() error {
 	return nil
 }
 
-// checkpoint checks the interrupt and the length of the output.
+// checkpoint checks the interrupt, charges a step when active, and checks output length.
 func (js *jsonStringifier) checkpoint() error {
 	if err := js.sb.checkLength(js.r); err != nil {
 		return err
 	}
-	return js.r.CheckInterrupt()
+	return js.r.checkWork(1)
 }
 
 func (js *jsonStringifier) number(f float64) {

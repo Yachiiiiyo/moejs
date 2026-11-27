@@ -116,6 +116,16 @@ func (r *Realm) agCompleteStep(ag *asyncGenerator, v Value, throw, done bool) er
 // (AsyncGeneratorAwaitReturn, resumed in promiseSettled).
 func (r *Realm) agDrainQueue(ag *asyncGenerator) error {
 	for len(ag.queue) > 0 {
+		if err := r.CheckInterrupt(); err != nil {
+			r.agAbort(ag)
+			return err
+		}
+		if r.lazy != nil && r.lazy.stepMax > 0 {
+			if err := r.chargeStepAt(1, ag.g.fn); err != nil {
+				r.agAbort(ag)
+				return err
+			}
+		}
 		req := &ag.queue[0]
 		var err error
 		switch {

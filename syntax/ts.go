@@ -34,7 +34,8 @@ func rebuildScopeNames(s *Scope) {
 }
 
 // elideTSDefaultTypeExport drops `export default TypeName` when TypeName was
-// declared only as a type-only declaration (type/interface/declare/import type)
+// declared only as a pure type-only declaration (type/interface/import type),
+// is not an ambient runtime value (`declare const/let/var/function/class`),
 // and has no runtime binding in the module scope.
 func (r *resolver) elideTSDefaultTypeExport(root *Scope, m *Module) {
 	if len(m.tsTypeNames) == 0 {
@@ -47,7 +48,7 @@ func (r *resolver) elideTSDefaultTypeExport(root *Scope, m *Module) {
 			continue
 		}
 		id, ok := ed.Decl.(*Ident)
-		if !ok || !m.tsTypeNames[id.Name] || root.Lookup(id.Name) != nil {
+		if !ok || !m.tsTypeNames[id.Name] || m.tsAmbientNames[id.Name] || root.Lookup(id.Name) != nil {
 			continue
 		}
 		m.Body[i] = &EmptyStmt{Span: ed.Span}
@@ -177,72 +178,196 @@ func (r *resolver) elideTSImports() {
 
 // ---- Speculative backtracking and token splitting ---------------------------
 
+// tsSpecRule identifies a speculative TypeScript lookahead/backtrack rule for
+// failure memoization in parser.tsFailMemo (preventing O(2^N) backtracking).
+type tsSpecRule uint8
+
+const (
+	tsRuleNone tsSpecRule = iota
+	tsRuleTypeAliasDecl
+	tsRuleInterfaceDecl
+	tsRuleNamespaceDecl
+	tsRuleImportEquals
+	tsRuleImportType
+	tsRuleTypeModImportExport
+	tsRuleArrowHead
+	tsRuleAsyncArrowHead
+	tsRuleGenericArrow
+	tsRuleAsyncGenericArrow
+	tsRuleAsyncSingleArrow
+	tsRuleCallTypeArgs
+	tsRuleNewTypeArgs
+	tsRuleClassIndexSig
+	tsRuleFuncType
+	tsRuleNamedTupleElem
+	tsRuleMappedType
+	tsRuleIndexSigInType
+	tsRuleInferExtends
+	tsRuleDefaultGenericArrow
+	tsRuleDefaultAngle
+	tsRuleDefaultAsyncGeneric
+)
+
+// pollTS checks Options.Stop periodically during TypeScript speculative
+// lookahead and type-stripping loops so cancellation is prompt even within a
+// single statement.
+func (p *parser) pollTS() {
+	if p.stop != nil {
+		n := p.tsTicks
+		p.tsTicks = n + 1
+		if n&(stopEvery-1) == 0 {
+			stopNow(p.stop)
+		}
+	}
+}
+
+type tsSnapshot struct {
+	lexer         lexer
+	prevEnd       int
+	depth         int
+	lines         int
+	awaitKw       bool
+	yieldKw       bool
+	funcDepth     int
+	nonArrowDepth int
+	blockDepth    int
+	inLoop        int32
+	inSwitch      int32
+	labelsLen     int
+	labelBase     int
+	pendingLabels int
+	asyncNL       int
+	spreadComma   int
+}
+
+func (p *parser) saveTS() tsSnapshot {
+	return tsSnapshot{
+		lexer:         p.lexer,
+		prevEnd:       p.prevEnd,
+		depth:         p.depth,
+		lines:         len(p.file.lineStarts),
+		awaitKw:       p.awaitKw,
+		yieldKw:       p.yieldKw,
+		funcDepth:     p.funcDepth,
+		nonArrowDepth: p.nonArrowDepth,
+		blockDepth:    p.blockDepth,
+		inLoop:        p.inLoop,
+		inSwitch:      p.inSwitch,
+		labelsLen:     len(p.labels),
+		labelBase:     p.labelBase,
+		pendingLabels: p.pendingLabels,
+		asyncNL:       p.asyncNL,
+		spreadComma:   p.spreadComma,
+	}
+}
+
+func (p *parser) restoreTS(s tsSnapshot) {
+	p.lexer = s.lexer
+	p.prevEnd = s.prevEnd
+	p.depth = s.depth
+	p.file.lineStarts = p.file.lineStarts[:s.lines]
+	p.awaitKw = s.awaitKw
+	p.yieldKw = s.yieldKw
+	p.funcDepth = s.funcDepth
+	p.nonArrowDepth = s.nonArrowDepth
+	p.blockDepth = s.blockDepth
+	p.inLoop = s.inLoop
+	p.inSwitch = s.inSwitch
+	p.labels = p.labels[:s.labelsLen]
+	p.labelBase = s.labelBase
+	p.pendingLabels = s.pendingLabels
+	p.asyncNL = s.asyncNL
+	p.spreadComma = s.spreadComma
+}
+
+func (p *parser) tsMemoKey(rule tsSpecRule) uint64 {
+	var mode uint64
+	if p.strict {
+		mode |= 1
+	}
+	if p.awaitKw {
+		mode |= 2
+	}
+	if p.yieldKw {
+		mode |= 4
+	}
+	return uint64(p.start)<<8 | uint64(rule)<<3 | mode
+}
+
 // tryTS runs fn speculatively. If fn returns false or triggers a parser
-// bailout error, the lexer, position, recursion depth, and line table are
-// restored cleanly so the caller can fall back to JavaScript parsing.
+// bailout error, the lexer, position, recursion depth, statement context, and
+// line table are restored cleanly so the caller can fall back to JavaScript
+// parsing. Failed attempts are memoized by (byteOffset, rule, mode) across
+// backtracks so nested speculative parses cannot blow up exponentially.
 // Interrupt errors (stopped) always propagate.
-func (p *parser) tryTS(fn func() bool) (ok bool) {
-	savedLexer := p.lexer
-	savedPrevEnd := p.prevEnd
-	savedDepth := p.depth
-	savedLines := len(p.file.lineStarts)
-	savedAwait := p.awaitKw
-	savedYield := p.yieldKw
+func (p *parser) tryTS(rule tsSpecRule, fn func() bool) (ok bool) {
+	p.pollTS()
+	var key uint64
+	if rule != tsRuleNone {
+		key = p.tsMemoKey(rule)
+		if _, failed := p.tsFailMemo[key]; failed {
+			return false
+		}
+	}
+	snap := p.saveTS()
+	prevDepthExceeded := p.depthExceeded
+	p.depthExceeded = false
 	defer func() {
+		hitDepth := p.depthExceeded
+		p.depthExceeded = prevDepthExceeded
 		if r := recover(); r != nil {
 			if _, isBail := r.(bailout); isBail {
-				p.lexer = savedLexer
-				p.prevEnd = savedPrevEnd
-				p.depth = savedDepth
-				p.awaitKw = savedAwait
-				p.yieldKw = savedYield
-				p.file.lineStarts = p.file.lineStarts[:savedLines]
+				p.restoreTS(snap)
 				ok = false
-				return
+			} else {
+				p.restoreTS(snap)
+				panic(r)
 			}
-			panic(r)
+		} else if !ok {
+			p.restoreTS(snap)
 		}
-		if !ok {
-			p.lexer = savedLexer
-			p.prevEnd = savedPrevEnd
-			p.depth = savedDepth
-			p.awaitKw = savedAwait
-			p.yieldKw = savedYield
-			p.file.lineStarts = p.file.lineStarts[:savedLines]
+		if !ok && !hitDepth && rule != tsRuleNone {
+			if p.tsFailMemo == nil {
+				p.tsFailMemo = make(map[uint64]struct{})
+			}
+			p.tsFailMemo[key] = struct{}{}
 		}
 	}()
 	return fn()
 }
 
 // peekTS runs fn purely for lookahead and unconditionally restores parser
-// state on return (including on bailout).
-func (p *parser) peekTS(fn func() bool) (ok bool) {
-	savedLexer := p.lexer
-	savedPrevEnd := p.prevEnd
-	savedDepth := p.depth
-	savedLines := len(p.file.lineStarts)
-	savedAwait := p.awaitKw
-	savedYield := p.yieldKw
+// state on return (including on bailout), memoizing failed attempts.
+func (p *parser) peekTS(rule tsSpecRule, fn func() bool) (ok bool) {
+	p.pollTS()
+	var key uint64
+	if rule != tsRuleNone {
+		key = p.tsMemoKey(rule)
+		if _, failed := p.tsFailMemo[key]; failed {
+			return false
+		}
+	}
+	snap := p.saveTS()
+	prevDepthExceeded := p.depthExceeded
+	p.depthExceeded = false
 	defer func() {
+		hitDepth := p.depthExceeded
+		p.depthExceeded = prevDepthExceeded
 		if r := recover(); r != nil {
 			if _, isBail := r.(bailout); isBail {
 				ok = false
 			} else {
-				p.lexer = savedLexer
-				p.prevEnd = savedPrevEnd
-				p.depth = savedDepth
-				p.awaitKw = savedAwait
-				p.yieldKw = savedYield
-				p.file.lineStarts = p.file.lineStarts[:savedLines]
+				p.restoreTS(snap)
 				panic(r)
 			}
 		}
-		p.lexer = savedLexer
-		p.prevEnd = savedPrevEnd
-		p.depth = savedDepth
-		p.awaitKw = savedAwait
-		p.yieldKw = savedYield
-		p.file.lineStarts = p.file.lineStarts[:savedLines]
+		p.restoreTS(snap)
+		if !ok && !hitDepth && rule != tsRuleNone {
+			if p.tsFailMemo == nil {
+				p.tsFailMemo = make(map[uint64]struct{})
+			}
+			p.tsFailMemo[key] = struct{}{}
+		}
 	}()
 	return fn()
 }
@@ -278,41 +403,21 @@ func (p *parser) isTSGt() bool {
 	return false
 }
 
-// eatTSGt consumes a single `>`, splitting compound tokens (`>>`, `>>>`, `>=`,
-// `>>=`, `>>>=`) in place without disturbing lexer offsets or line tables.
+// eatTSGt consumes a single `>`, rewinding and rescanning the remainder of
+// compound `>` tokens (`>>`, `>>>`, `>=`, `>>=`, `>>>=`) so sequences like
+// `>=>`, `>===`, `>==`, and `>>>>` produce the exact following token.
 func (p *parser) eatTSGt() bool {
 	switch p.tok {
 	case Gt:
 		p.next()
 		return true
-	case Shr: // >> -> >
+	case Shr, UShr, GtEq, ShrAssign, UShrAssign:
 		p.prevEnd = p.start + 1
-		p.start++
-		p.tok = Gt
-		p.nlBefore = false
-		return true
-	case UShr: // >>> -> >>
-		p.prevEnd = p.start + 1
-		p.start++
-		p.tok = Shr
-		p.nlBefore = false
-		return true
-	case GtEq: // >= -> =
-		p.prevEnd = p.start + 1
-		p.start++
-		p.tok = Assign
-		p.nlBefore = false
-		return true
-	case ShrAssign: // >>= -> >=
-		p.prevEnd = p.start + 1
-		p.start++
-		p.tok = GtEq
-		p.nlBefore = false
-		return true
-	case UShrAssign: // >>>= -> >>=
-		p.prevEnd = p.start + 1
-		p.start++
-		p.tok = ShrAssign
+		p.lexer.pos = p.start + 1
+		p.lexer.next()
+		if reclassifiable[p.tok] {
+			p.reclassify()
+		}
 		p.nlBefore = false
 		return true
 	}
@@ -330,13 +435,23 @@ func (p *parser) isTSKeyword(kw Token, name string) bool {
 }
 
 func (p *parser) recordTSTypeName(name string) {
-	if !p.isModule || p.funcDepth != 0 || p.blockDepth != 0 || name == "" {
+	if !p.isModule || p.funcDepth != 0 || p.blockDepth != 0 || p.inSwitch != 0 || name == "" {
 		return
 	}
 	if p.tsTypeNames == nil {
 		p.tsTypeNames = make(map[string]bool)
 	}
 	p.tsTypeNames[name] = true
+}
+
+func (p *parser) recordTSAmbientName(name string) {
+	if !p.isModule || p.funcDepth != 0 || p.blockDepth != 0 || p.inSwitch != 0 || name == "" {
+		return
+	}
+	if p.tsAmbientNames == nil {
+		p.tsAmbientNames = make(map[string]bool)
+	}
+	p.tsAmbientNames[name] = true
 }
 
 func (p *parser) isTSIdentNameTok(tok Token) bool {
@@ -399,7 +514,7 @@ func (p *parser) tryParseTSDeclStmt() Stmt {
 // `type Name[<T>] = Type` alias rather than a JS expression such as `type = 1`,
 // `type()`, `type as number`, or `type\nx = 1`.
 func (p *parser) isTSTypeAliasDecl() bool {
-	return p.peekTS(func() bool {
+	return p.peekTS(tsRuleTypeAliasDecl, func() bool {
 		p.next() // past `type`
 		if p.nlBefore || !p.isTSTypeNameTok(p.tok) {
 			return false
@@ -439,7 +554,7 @@ func (p *parser) parseTSTypeAliasDecl() Stmt {
 // isTSInterfaceDecl reports whether the current `interface` token starts an
 // interface declaration (with no line break before its name).
 func (p *parser) isTSInterfaceDecl() bool {
-	return p.peekTS(func() bool {
+	return p.peekTS(tsRuleInterfaceDecl, func() bool {
 		p.next() // past `interface`
 		if p.nlBefore || !p.isTSTypeNameTok(p.tok) {
 			return false
@@ -472,7 +587,7 @@ func (p *parser) parseTSInterfaceDecl() Stmt {
 // or `namespace = 1`).
 func (p *parser) isTSNamespaceDecl() bool {
 	isModuleKw := p.val == "module"
-	return p.peekTS(func() bool {
+	return p.peekTS(tsRuleNamespaceDecl, func() bool {
 		p.next() // past `namespace` / `module`
 		if p.nlBefore {
 			return false
@@ -515,7 +630,8 @@ func (p *parser) isTSDeclareStmt() bool {
 }
 
 // parseTSDeclareStmt strips any ambient `declare ...` statement into an
-// *EmptyStmt while recording top-level declared names in tsTypeNames.
+// *EmptyStmt while recording top-level ambient value names in tsAmbientNames
+// (and `declare type`/`declare interface` in tsTypeNames).
 func (p *parser) parseTSDeclareStmt() Stmt {
 	start := p.start
 	p.next() // consume `declare`
@@ -528,9 +644,10 @@ func (p *parser) parseTSDeclareStmt() Stmt {
 		}
 		// Ambient variable declaration: `declare const x: T, y?: U;`
 		for {
+			p.pollTS()
 			target := p.parseBindingTarget()
 			for _, id := range boundNames(target, nil) {
-				p.recordTSTypeName(id.Name)
+				p.recordTSAmbientName(id.Name)
 			}
 			if p.tok == Not && !p.nlBefore {
 				p.next()
@@ -586,7 +703,7 @@ func (p *parser) parseTSDeclareStmt() Stmt {
 			p.next()
 		} else {
 			name := p.skipTSIdentName()
-			p.recordTSTypeName(name)
+			p.recordTSAmbientName(name)
 			for p.eat(Dot) {
 				p.skipTSIdentName()
 			}
@@ -606,7 +723,7 @@ func (p *parser) parseTSAmbientFunc(start int) Stmt {
 	p.expect(KwFunction)
 	p.eat(Mul)
 	if p.isTSTypeNameTok(p.tok) {
-		p.recordTSTypeName(p.val)
+		p.recordTSAmbientName(p.val)
 		p.next()
 	}
 	if p.isTSLt() {
@@ -623,7 +740,7 @@ func (p *parser) parseTSAmbientFunc(start int) Stmt {
 func (p *parser) parseTSAmbientClass(start int) Stmt {
 	p.expect(KwClass)
 	if p.isTSTypeNameTok(p.tok) {
-		p.recordTSTypeName(p.val)
+		p.recordTSAmbientName(p.val)
 		p.next()
 	}
 	if p.isTSLt() {
@@ -643,7 +760,7 @@ func (p *parser) parseTSAmbientClass(start int) Stmt {
 func (p *parser) parseTSAmbientEnum(start int) Stmt {
 	p.expect(KwEnum)
 	if p.isTSTypeNameTok(p.tok) {
-		p.recordTSTypeName(p.val)
+		p.recordTSAmbientName(p.val)
 		p.next()
 	}
 	p.skipTSBalancedBraces()
@@ -657,6 +774,7 @@ func (p *parser) skipTSBalancedBraces() {
 	p.expect(LBrace)
 	depth := 1
 	for depth > 0 {
+		p.pollTS()
 		switch p.tok {
 		case EOF:
 			p.unexpected()
@@ -675,33 +793,19 @@ func (p *parser) skipTSBalancedBraces() {
 }
 
 func (p *parser) skipTSTemplate() {
+	p.enter()
+	defer p.leave()
 	for {
+		p.pollTS()
 		if p.tail {
 			p.next()
 			return
 		}
 		p.next() // past `${`
-		depth := 0
-		for {
-			switch p.tok {
-			case EOF:
-				p.unexpected()
-			case LBrace:
-				depth++
-				p.next()
-			case RBrace:
-				if depth == 0 {
-					goto cont
-				}
-				depth--
-				p.next()
-			case Template:
-				p.skipTSTemplate()
-			default:
-				p.next()
-			}
+		p.skipTSBalancedExpr(RBrace, false)
+		if p.tok != RBrace {
+			p.unexpected()
 		}
-	cont:
 		p.rescanTemplateContinuation()
 	}
 }
@@ -724,7 +828,7 @@ func (p *parser) skipTSVarTypeAnnotation(target Pattern) {
 // isTSImportEquals reports whether the current `import` keyword is followed by
 // `Ident =` (used in script mode to report a clear `import =` error).
 func (p *parser) isTSImportEquals() bool {
-	return p.peekTS(func() bool {
+	return p.peekTS(tsRuleImportEquals, func() bool {
 		p.next() // past `import`
 		if p.tok != Identifier {
 			return false
@@ -741,7 +845,7 @@ func (p *parser) isTSImportType() bool {
 	if !p.isIdent("type") {
 		return false
 	}
-	return p.peekTS(func() bool {
+	return p.peekTS(tsRuleImportType, func() bool {
 		p.next() // past `type`
 		switch p.tok {
 		case LBrace, Mul:
@@ -775,6 +879,7 @@ func (p *parser) parseTSImportType(start int) Stmt {
 	case LBrace:
 		p.next()
 		for p.tok != RBrace {
+			p.pollTS()
 			impPos := p.start
 			impTok := p.tok
 			imported := p.parseModuleExportName()
@@ -828,6 +933,7 @@ func (p *parser) parseTSImportType(start int) Stmt {
 			} else if p.tok == LBrace {
 				p.next()
 				for p.tok != RBrace {
+					p.pollTS()
 					imported := p.parseModuleExportName()
 					if p.isIdent("as") {
 						p.next()
@@ -859,21 +965,31 @@ func (p *parser) parseTSImportType(start int) Stmt {
 
 // isTSTypeModifierInImportExport reports whether `type` inside `import { ... }`
 // or `export { ... }` is the TypeScript type-only specifier modifier rather
-// than a specifier named `type` (e.g. `{ type }` or `{ type as t }`).
+// than a specifier named `type` (e.g. `{ type }`, `{ type as t }`, or
+// `{ type as as }`).
 func (p *parser) isTSTypeModifierInImportExport() bool {
 	if !p.isIdent("type") {
 		return false
 	}
-	return p.peekTS(func() bool {
+	return p.peekTS(tsRuleTypeModImportExport, func() bool {
 		p.next() // past `type`
 		if p.tok == Comma || p.tok == RBrace {
 			return false
 		}
 		if p.isIdent("as") {
-			p.next() // past `as`
-			// `{ type as }` or `{ type as as x }` -> `type` is the modifier.
+			p.next() // past first `as`
+			if p.tok == Comma || p.tok == RBrace {
+				// `{ type as }` -> `type` is the modifier, `as` is the name.
+				return true
+			}
+			if p.isIdent("as") {
+				p.next() // past second `as`
+				// `{ type as as }` -> `type` aliased to `as` (JS).
+				// `{ type as as x }` -> `type` is the modifier, `as` aliased to `x`.
+				return p.tok != Comma && p.tok != RBrace
+			}
 			// `{ type as x }` -> `type` is the imported/exported name.
-			return p.tok == Comma || p.tok == RBrace || p.isIdent("as")
+			return false
 		}
 		return p.tok == String || p.isTSIdentNameTok(p.tok)
 	})
@@ -904,16 +1020,14 @@ func (p *parser) tryParseTSExport(start int) Stmt {
 				return &EmptyStmt{Span{start, p.prevEnd}}
 			}
 		case p.isIdent("type"):
-			tok, nl, _ := p.peek()
-			if !nl {
-				switch {
-				case tok == LBrace:
-					return p.parseTSExportTypeNamed(start)
-				case tok == Mul:
-					return p.parseTSExportTypeAll(start)
-				case p.isTSTypeAliasDecl():
-					return p.parseTSTypeAliasDecl()
-				}
+			tok, _, _ := p.peek()
+			switch {
+			case tok == LBrace:
+				return p.parseTSExportTypeNamed(start)
+			case tok == Mul:
+				return p.parseTSExportTypeAll(start)
+			case p.isTSTypeAliasDecl():
+				return p.parseTSTypeAliasDecl()
 			}
 		case p.isIdent("declare"):
 			if p.isTSDeclareStmt() {
@@ -938,6 +1052,7 @@ func (p *parser) parseTSExportTypeNamed(start int) Stmt {
 	p.next() // consume `type`
 	p.expect(LBrace)
 	for p.tok != RBrace {
+		p.pollTS()
 		p.parseModuleExportName()
 		if p.isIdent("as") {
 			p.next()
@@ -974,63 +1089,85 @@ func (p *parser) parseTSExportTypeAll(start int) Stmt {
 
 // ---- Arrow functions --------------------------------------------------------
 
-// isTSArrowHead reports whether the current `(` (or `async (` when isAsync is
-// true) begins a TypeScript arrow function parameter list (with optional type
-// annotations and optional `: ReturnType`) followed by `=>` on the same line.
-func (p *parser) isTSArrowHead(isAsync bool) bool {
-	return p.peekTS(func() bool {
-		if isAsync {
-			p.next() // past `async`
-		}
-		if p.tok != LParen {
-			return false
-		}
-		p.skipTSParamList()
-		if p.eat(Colon) {
-			p.skipTSReturnType()
-		}
-		return p.tok == Arrow && !p.nlBefore
-	})
-}
-
-// isTSGenericArrow reports whether the current `<` begins a generic arrow
-// function `<T>(...)[: R] => ...` rather than an angle-bracket assertion
-// `<T>expr`.
-func (p *parser) isTSGenericArrow() bool {
-	return p.peekTS(func() bool {
-		p.skipTSTypeParams()
-		if p.tok != LParen {
-			return false
-		}
-		p.skipTSParamList()
-		if p.eat(Colon) {
-			p.skipTSReturnType()
-		}
-		return p.tok == Arrow && !p.nlBefore
-	})
-}
-
-// isTSAsyncGenericArrow reports whether `async <...>` begins an async generic
-// arrow function `async <T>(...)[: R] => ...` rather than a comparison
-// `async < b`.
-func (p *parser) isTSAsyncGenericArrow() bool {
-	return p.peekTS(func() bool {
+// isTSAsyncSingleParamArrow reports whether `async as` / `async satisfies`
+// is followed on the same line by `=>` (so `async as => body` parses as an
+// async arrow, while `async as number` / `async satisfies T` parses as a type
+// assertion / satisfies expression).
+func (p *parser) isTSAsyncSingleParamArrow() bool {
+	return p.peekTS(tsRuleAsyncSingleArrow, func() bool {
 		p.next() // past `async`
-		p.skipTSTypeParams()
+		p.next() // past `as` / `satisfies`
+		return p.tok == Arrow && !p.nlBefore
+	})
+}
+
+// tryParseTSArrowHead speculatively parses `(params)[: ReturnType]` (or
+// `async (params)[: ReturnType]` when isAsync is true) followed by `=>` on the
+// same line. On success, the parser stays positioned at `=>` and returns the
+// parsed parameters directly (single pass, full expression parser for default
+// initializers). On failure, state is restored and the failure is memoized.
+func (p *parser) tryParseTSArrowHead(isAsync bool) (params []Pattern, rest Pattern, ok bool) {
+	rule := tsRuleArrowHead
+	if isAsync {
+		rule = tsRuleAsyncArrowHead
+	}
+	ok = p.tryTS(rule, func() bool {
+		if isAsync {
+			p.next() // consume `async`
+		}
 		if p.tok != LParen {
 			return false
 		}
-		p.skipTSParamList()
+		params, rest = p.parseTSArrowParams(isAsync)
 		if p.eat(Colon) {
 			p.skipTSReturnType()
 		}
 		return p.tok == Arrow && !p.nlBefore
 	})
+	if !ok {
+		return nil, nil, false
+	}
+	if isAsync {
+		p.checkAsyncArrowAwait(params, rest)
+	}
+	return params, rest, true
+}
+
+// tryParseTSGenericArrow speculatively parses `[async] <T>(params)[: ReturnType]`
+// followed by `=>` on the same line.
+func (p *parser) tryParseTSGenericArrow(isAsync bool) (params []Pattern, rest Pattern, ok bool) {
+	rule := tsRuleGenericArrow
+	if isAsync {
+		rule = tsRuleAsyncGenericArrow
+	}
+	ok = p.tryTS(rule, func() bool {
+		if isAsync {
+			p.next() // consume `async`
+		}
+		p.skipTSTypeParams()
+		if p.tok != LParen {
+			return false
+		}
+		params, rest = p.parseTSArrowParams(isAsync)
+		if p.eat(Colon) {
+			p.skipTSReturnType()
+		}
+		return p.tok == Arrow && !p.nlBefore
+	})
+	if !ok {
+		return nil, nil, false
+	}
+	if isAsync {
+		p.checkAsyncArrowAwait(params, rest)
+	}
+	return params, rest, true
 }
 
 // parseTSArrowParams parses `(params)` of a TypeScript arrow function,
-// stripping `this: T`, `?`, `: Type`, and `: Type` on rest parameters while
-// enforcing async arrow `await` restrictions when isAsync is true.
+// stripping `this: T`, `?`, `: Type`, and `: Type` on rest parameters.
+// Async arrow `await` validation runs in checkAsyncArrowAwait once `=>` is
+// confirmed so calls like `async(a = await 1)` inside async functions still
+// backtrack cleanly.
 func (p *parser) parseTSArrowParams(isAsync bool) (params []Pattern, rest Pattern) {
 	outerAwait := p.awaitKw
 	if isAsync {
@@ -1039,6 +1176,7 @@ func (p *parser) parseTSArrowParams(isAsync bool) (params []Pattern, rest Patter
 	p.expect(LParen)
 	first := true
 	for p.tok != RParen {
+		p.pollTS()
 		if first && p.tok == KwThis {
 			first = false
 			p.next()
@@ -1073,28 +1211,58 @@ func (p *parser) parseTSArrowParams(isAsync bool) (params []Pattern, rest Patter
 		p.reword()
 	}
 	p.next() // consume `)`
-	if isAsync {
-		awaitPos := -1
-		for _, prm := range params {
-			Inspect(prm, func(n Node) bool {
-				if awaitPos >= 0 {
-					return false
-				}
-				switch n := n.(type) {
-				case *AwaitExpr:
-					awaitPos = n.Pos
-					return false
-				case *Function:
-					return false
-				}
-				return true
-			})
-		}
-		if awaitPos >= 0 {
-			p.fail(awaitPos, "Illegal await-expression in formal parameters of async function")
-		}
-	}
 	return params, rest
+}
+
+// checkAsyncArrowAwait rejects any `await` expression in an async arrow's
+// formal parameters or rest parameter (including nested arrow parameters and
+// class heritage/computed keys).
+func (p *parser) checkAsyncArrowAwait(params []Pattern, rest Pattern) {
+	awaitPos := -1
+	var visit func(Node) bool
+	visit = func(n Node) bool {
+		if awaitPos >= 0 {
+			return false
+		}
+		switch n := n.(type) {
+		case *AwaitExpr:
+			awaitPos = n.Pos
+			return false
+		case *Function:
+			if n.IsArrow {
+				for _, prm := range n.Params {
+					Inspect(prm, visit)
+				}
+				if n.Rest != nil {
+					Inspect(n.Rest, visit)
+				}
+			}
+			return false
+		case *Class:
+			if n.Name != nil {
+				visit(n.Name)
+			}
+			if n.Super != nil {
+				Inspect(n.Super, visit)
+			}
+			for _, m := range n.Members {
+				if m.Computed {
+					Inspect(m.Key, visit)
+				}
+			}
+			return false
+		}
+		return true
+	}
+	for _, prm := range params {
+		Inspect(prm, visit)
+	}
+	if rest != nil {
+		Inspect(rest, visit)
+	}
+	if awaitPos >= 0 {
+		p.fail(awaitPos, "Illegal await-expression in formal parameters of async function")
+	}
 }
 
 // ---- Generic call / new / tagged template type arguments --------------------
@@ -1105,7 +1273,11 @@ func (p *parser) parseTSArrowParams(isAsync bool) (params []Pattern, rest Patter
 // instantiation expressions, so `a < b && c > d` and `a < b > c` backtrack
 // cleanly into JavaScript relational expressions.
 func (p *parser) tryTSCallTypeArgs(allowCall bool) bool {
-	return p.tryTS(func() bool {
+	rule := tsRuleCallTypeArgs
+	if !allowCall {
+		rule = tsRuleNewTypeArgs
+	}
+	return p.tryTS(rule, func() bool {
 		p.skipTSTypeArgs()
 		if !allowCall {
 			// Inside `new Callee<T>(...)` or `new Callee<T>`
@@ -1142,8 +1314,10 @@ func (p *parser) canStartExpr() bool {
 		LParen, LBrack, LBrace,
 		Plus, Minus, Not, BitNot, Inc, Dec, Div, DivAssign,
 		KwThis, KwSuper, KwNew, KwFunction, KwClass, KwTrue, KwFalse, KwNull,
-		KwTypeof, KwVoid, KwDelete, KwAwait, KwYield, KwImport, KwLet:
+		KwTypeof, KwVoid, KwDelete, KwAwait, KwYield, KwImport:
 		return true
+	case KwLet:
+		return !p.strict && !p.isLetDecl(true)
 	}
 	return false
 }
@@ -1172,14 +1346,18 @@ func (p *parser) checkTSCtorParamProp() {
 
 // parseTSClassModifiers consumes any leading TypeScript/JS class member
 // modifiers (`public`, `private`, `protected`, `static`, `readonly`,
-// `override`, `abstract`, `declare`, `accessor`) in any order, without
-// mistaking a member literally named after a modifier for a modifier.
+// `override`, `abstract`, `declare`, `accessor`) in any order, respecting ASI
+// line breaks, disallowing duplicate `static`, and rejecting runtime-emitting
+// `accessor` class fields.
 func (p *parser) parseTSClassModifiers() (isStatic, isDeclare, isAbstract, staticBlock bool) {
 	for {
+		p.pollTS()
 		tok := p.tok
 		isMod := false
 		switch tok {
-		case KwPublic, KwPrivate, KwProtected, KwStatic:
+		case KwStatic:
+			isMod = !isStatic
+		case KwPublic, KwPrivate, KwProtected:
 			isMod = true
 		case Identifier:
 			if !p.escaped {
@@ -1192,7 +1370,7 @@ func (p *parser) parseTSClassModifiers() (isStatic, isDeclare, isAbstract, stati
 		if !isMod {
 			return isStatic, isDeclare, isAbstract, false
 		}
-		nextTok, _, _ := p.peek()
+		nextTok, nl, _ := p.peek()
 		// If followed by a member punctuation token, this word is the member name itself.
 		switch nextTok {
 		case LParen, Lt, Shl, Assign, Semicolon, RBrace, Colon, Question, Not:
@@ -1204,6 +1382,12 @@ func (p *parser) parseTSClassModifiers() (isStatic, isDeclare, isAbstract, stati
 			}
 			return isStatic, isDeclare, isAbstract, false
 		}
+		// TypeScript modifiers (all except `static`) forbid a line terminator
+		// before the following modifier or member key; a newline turns the word
+		// into a field name via ASI.
+		if nl && tok != KwStatic {
+			return isStatic, isDeclare, isAbstract, false
+		}
 		switch tok {
 		case KwStatic:
 			isStatic = true
@@ -1213,6 +1397,8 @@ func (p *parser) parseTSClassModifiers() (isStatic, isDeclare, isAbstract, stati
 				isDeclare = true
 			case "abstract":
 				isAbstract = true
+			case "accessor":
+				p.fail(p.start, "TypeScript 'accessor' class fields are not supported in type-stripping mode")
 			}
 		}
 		p.next()
@@ -1223,7 +1409,7 @@ func (p *parser) parseTSClassModifiers() (isStatic, isDeclare, isAbstract, stati
 // index signature `[key: KeyType]: ValType;` rather than a computed class
 // member `[expr]`.
 func (p *parser) trySkipTSClassIndexSig() bool {
-	return p.tryTS(func() bool {
+	return p.tryTS(tsRuleClassIndexSig, func() bool {
 		p.expect(LBrack)
 		if p.tok != Identifier && p.tok != KwLet {
 			return false
@@ -1300,6 +1486,7 @@ func (p *parser) skipTSReturnType() {
 func (p *parser) skipTSConditionalType(allowCond bool) {
 	p.enter()
 	defer p.leave()
+	p.pollTS()
 	// Function and constructor types bind looser than union/intersection.
 	switch {
 	case p.isTSLt():
@@ -1337,7 +1524,7 @@ func (p *parser) skipTSConditionalType(allowCond bool) {
 		}
 	}
 
-	p.skipTSUnionType()
+	p.skipTSUnionType(allowCond)
 	if allowCond && p.tok == KwExtends {
 		p.next()
 		p.skipTSNonConditionalType()
@@ -1351,7 +1538,7 @@ func (p *parser) skipTSConditionalType(allowCond bool) {
 // trySkipTSFuncType speculatively parses `(...) => ReturnType`. If `=>` does
 // not follow `)`, it backtracks so `(` can be parsed as a parenthesized type.
 func (p *parser) trySkipTSFuncType() bool {
-	return p.tryTS(func() bool {
+	return p.tryTS(tsRuleFuncType, func() bool {
 		p.skipTSParamList()
 		if p.tok != Arrow || p.nlBefore {
 			return false
@@ -1362,31 +1549,33 @@ func (p *parser) trySkipTSFuncType() bool {
 	})
 }
 
-func (p *parser) skipTSUnionType() {
+func (p *parser) skipTSUnionType(allowCond bool) {
 	p.eat(BitOr) // optional leading `|`
-	p.skipTSIntersectionType()
+	p.skipTSIntersectionType(allowCond)
 	for p.eat(BitOr) {
-		p.skipTSIntersectionType()
+		p.pollTS()
+		p.skipTSIntersectionType(allowCond)
 	}
 }
 
-func (p *parser) skipTSIntersectionType() {
+func (p *parser) skipTSIntersectionType(allowCond bool) {
 	p.eat(BitAnd) // optional leading `&`
-	p.skipTSTypeOperator()
+	p.skipTSTypeOperator(allowCond)
 	for p.eat(BitAnd) {
-		p.skipTSTypeOperator()
+		p.pollTS()
+		p.skipTSTypeOperator(allowCond)
 	}
 }
 
-func (p *parser) skipTSTypeOperator() {
+func (p *parser) skipTSTypeOperator(allowCond bool) {
 	p.enter()
 	defer p.leave()
 	if p.tok == Identifier && !p.escaped {
 		switch p.val {
 		case "keyof", "readonly":
-			if tok, _, _ := p.peek(); !isTSTypeEndTok(tok) {
+			if tok, _, _ := p.peek(); canStartTSTypeOperand(tok) {
 				p.next()
-				p.skipTSTypeOperator()
+				p.skipTSTypeOperator(allowCond)
 				return
 			}
 		case "unique":
@@ -1399,8 +1588,20 @@ func (p *parser) skipTSTypeOperator() {
 			if tok, nl, _ := p.peek(); !nl && p.isTSTypeNameTok(tok) {
 				p.next() // consume `infer`
 				p.next() // consume inferred type parameter name
-				if p.eat(KwExtends) {
-					p.skipTSNonConditionalType()
+				if p.tok == KwExtends {
+					if allowCond {
+						// In conditional-allowed contexts like `(infer U extends string ? 1 : 2)`,
+						// `extends` belongs to the enclosing conditional type when `?` follows
+						// the constraint.
+						p.tryTS(tsRuleInferExtends, func() bool {
+							p.next()
+							p.skipTSNonConditionalType()
+							return p.tok != Question
+						})
+					} else {
+						p.next()
+						p.skipTSNonConditionalType()
+					}
 				}
 				return
 			}
@@ -1409,12 +1610,17 @@ func (p *parser) skipTSTypeOperator() {
 	p.skipTSPostfixType()
 }
 
-// isTSTypeEndTok reports tokens that cannot begin a type after a contextual
-// type operator (`keyof`, `readonly`), meaning the word itself is a type name.
-func isTSTypeEndTok(tok Token) bool {
+// canStartTSTypeOperand reports tokens that can validly start the operand of a
+// contextual type operator (`keyof`, `readonly`). Binary/expression operators
+// (including `+` and `-`, so `a as keyof + 1` / `a as readonly - 1` do not
+// consume `+ 1` / `- 1`) and generic `<` (`keyof<T>`) return false, causing the
+// word itself to be parsed as a type reference.
+func canStartTSTypeOperand(tok Token) bool {
 	switch tok {
-	case EOF, Semicolon, Comma, RParen, RBrack, RBrace, Gt, Shr, UShr, GtEq, ShrAssign, UShrAssign,
-		BitOr, BitAnd, Assign, Question, Colon, Arrow, Dot:
+	case Identifier, KwAwait, KwYield, KwLet, KwImplements, KwInterface, KwPackage,
+		KwPrivate, KwProtected, KwPublic, KwStatic,
+		KwVoid, KwNull, KwTrue, KwFalse, KwThis, String, Number, BigInt, Template,
+		KwTypeof, KwImport, LParen, LBrack, LBrace:
 		return true
 	}
 	return false
@@ -1426,6 +1632,7 @@ func (p *parser) skipTSPostfixType() {
 	// semicolon is not merged with a `[k: string]: V` index signature or
 	// computed member on the next line.
 	for p.tok == LBrack && !p.nlBefore {
+		p.pollTS()
 		p.next()
 		if !p.eat(RBrack) {
 			p.skipTSType()
@@ -1531,6 +1738,7 @@ func (p *parser) skipTSTemplateType() {
 func (p *parser) skipTSTupleType() {
 	p.expect(LBrack)
 	for p.tok != RBrack {
+		p.pollTS()
 		p.eat(Ellipsis)
 		// Check for named tuple element: `label[?]: Type`.
 		if p.isTSIdentNameTok(p.tok) && p.isTSNamedTupleElem() {
@@ -1550,7 +1758,7 @@ func (p *parser) skipTSTupleType() {
 }
 
 func (p *parser) isTSNamedTupleElem() bool {
-	return p.peekTS(func() bool {
+	return p.peekTS(tsRuleNamedTupleElem, func() bool {
 		p.next() // past label
 		p.eat(Question)
 		return p.tok == Colon
@@ -1564,6 +1772,7 @@ func (p *parser) isTSNamedTupleElem() bool {
 func (p *parser) skipTSTypeLiteral() {
 	p.expect(LBrace)
 	for p.tok != RBrace {
+		p.pollTS()
 		if p.tok == EOF {
 			p.unexpected()
 		}
@@ -1593,7 +1802,7 @@ func (p *parser) skipTSTypeMemberSep() {
 
 // trySkipTSMappedType skips `[+|-]readonly [K in T [as P]][+|-]?[: V]`.
 func (p *parser) trySkipTSMappedType() bool {
-	return p.tryTS(func() bool {
+	return p.tryTS(tsRuleMappedType, func() bool {
 		if p.tok == Plus || p.tok == Minus {
 			p.next()
 			if !p.isIdent("readonly") {
@@ -1646,7 +1855,7 @@ func (p *parser) skipTSTypeMember() {
 	}
 	// Construct signature: `[abstract] new [<T>](params)[: R]`
 	if p.tok == KwNew {
-		if tok, _, _ := p.peek(); tok == LParen || tok == Lt || tok == Shl {
+		if tok, nl, _ := p.peek(); !nl && (tok == LParen || tok == Lt || tok == Shl) {
 			p.next()
 			if p.isTSLt() {
 				p.skipTSTypeParams()
@@ -1659,7 +1868,7 @@ func (p *parser) skipTSTypeMember() {
 		}
 	}
 	if p.isIdent("abstract") {
-		if tok, _, _ := p.peek(); tok == KwNew {
+		if tok, nl, _ := p.peek(); !nl && tok == KwNew {
 			p.next()
 			p.next()
 			if p.isTSLt() {
@@ -1674,13 +1883,13 @@ func (p *parser) skipTSTypeMember() {
 	}
 	// Optional `readonly` modifier (not a property named `readonly`).
 	if p.isIdent("readonly") {
-		if tok, _, _ := p.peek(); tok != Colon && tok != Question && tok != LParen && tok != Lt && tok != Shl && tok != Semicolon && tok != Comma && tok != RBrace {
+		if tok, nl, _ := p.peek(); !nl && tok != Colon && tok != Question && tok != LParen && tok != Lt && tok != Shl && tok != Semicolon && tok != Comma && tok != RBrace {
 			p.next()
 		}
 	}
 	// Optional `get` / `set` accessor signature.
 	if p.isIdent("get") || p.isIdent("set") {
-		if tok, _, _ := p.peek(); tok != Colon && tok != Question && tok != LParen && tok != Lt && tok != Shl && tok != Semicolon && tok != Comma && tok != RBrace {
+		if tok, nl, _ := p.peek(); !nl && tok != Colon && tok != Question && tok != LParen && tok != Lt && tok != Shl && tok != Semicolon && tok != Comma && tok != RBrace {
 			p.next()
 			p.skipTSTypeMemberKey()
 			p.eat(Question)
@@ -1719,7 +1928,7 @@ func (p *parser) skipTSTypeMember() {
 }
 
 func (p *parser) trySkipTSIndexSigInType() bool {
-	return p.tryTS(func() bool {
+	return p.tryTS(tsRuleIndexSigInType, func() bool {
 		p.expect(LBrack)
 		if !p.isTSIdentNameTok(p.tok) {
 			return false
@@ -1761,6 +1970,7 @@ func (p *parser) skipTSTypeParams() {
 		p.unexpected() // empty `<>` is invalid
 	}
 	for {
+		p.pollTS()
 		// Type parameter modifiers: `const`, `in`, `out` (in any order).
 		for {
 			if p.tok == KwConst || p.tok == KwIn {
@@ -1804,6 +2014,7 @@ func (p *parser) skipTSTypeArgs() {
 		p.unexpected() // empty `<>` is invalid
 	}
 	for {
+		p.pollTS()
 		p.skipTSType()
 		if !p.eat(Comma) {
 			break
@@ -1813,13 +2024,13 @@ func (p *parser) skipTSTypeArgs() {
 }
 
 // skipTSParamList skips a TypeScript parameter list `(a: A, b?: B = def, ...c: C[])`
-// used in function types, call/construct signatures, ambient declarations, and
-// speculative arrow lookahead.
+// used in function types, call/construct signatures, and ambient declarations.
 func (p *parser) skipTSParamList() {
 	p.enter()
 	defer p.leave()
 	p.expect(LParen)
 	for p.tok != RParen {
+		p.pollTS()
 		if p.tok == EOF {
 			p.unexpected()
 		}
@@ -1866,12 +2077,13 @@ func (p *parser) isTSParamModifier() bool {
 }
 
 // skipTSBindingPattern skips `{ ... }` or `[ ... ]` inside a parameter list
-// (for function types and arrow lookahead).
+// (for function types and ambient declarations).
 func (p *parser) skipTSBindingPattern(open, close Token) {
 	p.enter()
 	defer p.leave()
 	p.expect(open)
 	for p.tok != close {
+		p.pollTS()
 		if p.tok == EOF {
 			p.unexpected()
 		}
@@ -1933,38 +2145,56 @@ func (p *parser) skipTSBindingPattern(open, close Token) {
 }
 
 // skipTSDefaultExpr skips a default parameter initializer inside `(...)` until
-// `,` or `)` at depth 0, in linear time, while handling regexes, templates, and
-// generic type arguments like `new Map<string, number>()`.
+// `,` or `)` at depth 0, while handling regexes, templates, postfix `!`, and
+// generic type arguments / angle-bracket assertions.
 func (p *parser) skipTSDefaultExpr() {
-	p.skipTSDefaultExprUntil(RParen)
+	p.skipTSBalancedExpr(RParen, true)
 }
 
 func (p *parser) skipTSDefaultExprUntil(stopClose Token) {
-	paren, brack, brace := 0, 0, 0
+	p.skipTSBalancedExpr(stopClose, true)
+}
+
+// skipTSBalancedExpr skips balanced expression tokens until stopClose (or `,`
+// when stopComma is true) at depth 0, tracking regex-vs-division contexts
+// (including postfix `!`, `if`/`while`/`for`/`with` condition parens, generic
+// calls/arrows, angle-bracket assertions, and nested templates).
+func (p *parser) skipTSBalancedExpr(stopClose Token, stopComma bool) {
+	var parenIsCond []bool
+	brack, brace := 0, 0
 	regexOK := true
+	condKw := false
+	afterFor := false
+	afterDot := false
+	prevAsync := false
 	for {
+		p.pollTS()
 		tok := p.tok
 		if tok == EOF {
 			p.unexpected()
 		}
-		if paren == 0 && brack == 0 && brace == 0 && (tok == Comma || tok == stopClose) {
+		if len(parenIsCond) == 0 && brack == 0 && brace == 0 && (tok == stopClose || (stopComma && tok == Comma)) {
 			return
 		}
 		switch tok {
 		case LParen:
-			paren++
+			parenIsCond = append(parenIsCond, condKw)
+			condKw, afterFor, afterDot, prevAsync = false, false, false, false
 			regexOK = true
 			p.next()
 		case RParen:
-			if paren == 0 {
+			if len(parenIsCond) == 0 {
 				return
 			}
-			paren--
-			regexOK = false
+			isCond := parenIsCond[len(parenIsCond)-1]
+			parenIsCond = parenIsCond[:len(parenIsCond)-1]
+			regexOK = isCond
+			condKw, afterFor, afterDot, prevAsync = false, false, false, false
 			p.next()
 		case LBrack:
 			brack++
 			regexOK = true
+			condKw, afterFor, afterDot, prevAsync = false, false, false, false
 			p.next()
 		case RBrack:
 			if brack == 0 {
@@ -1972,10 +2202,12 @@ func (p *parser) skipTSDefaultExprUntil(stopClose Token) {
 			}
 			brack--
 			regexOK = false
+			condKw, afterFor, afterDot, prevAsync = false, false, false, false
 			p.next()
 		case LBrace:
 			brace++
 			regexOK = true
+			condKw, afterFor, afterDot, prevAsync = false, false, false, false
 			p.next()
 		case RBrace:
 			if brace == 0 {
@@ -1983,10 +2215,12 @@ func (p *parser) skipTSDefaultExprUntil(stopClose Token) {
 			}
 			brace--
 			regexOK = false
+			condKw, afterFor, afterDot, prevAsync = false, false, false, false
 			p.next()
 		case Template:
 			p.skipTSTemplate()
 			regexOK = false
+			condKw, afterFor, afterDot, prevAsync = false, false, false, false
 		case Div, DivAssign:
 			if regexOK {
 				p.rescanRegex()
@@ -1996,15 +2230,72 @@ func (p *parser) skipTSDefaultExprUntil(stopClose Token) {
 				p.next()
 				regexOK = true
 			}
+			condKw, afterFor, afterDot, prevAsync = false, false, false, false
+		case Not:
+			// Postfix non-null assertion (`a! / 2`) keeps regexOK=false;
+			// prefix `!` (`!/a/`) or newline-separated `!` sets regexOK=true.
+			if regexOK || p.nlBefore {
+				regexOK = true
+			}
+			condKw, afterFor, afterDot, prevAsync = false, false, false, false
+			p.next()
 		case Lt, Shl:
-			// Handle generic calls/instantiations with commas inside defaults,
-			// e.g. `(m = new Map<string, number>()) => m`.
-			if !regexOK && p.tryTSCallTypeArgs(true) {
-				regexOK = false
-				continue
+			if regexOK {
+				if p.trySkipTSDefaultAngle() {
+					regexOK = true
+					condKw, afterFor, afterDot, prevAsync = false, false, false, false
+					continue
+				}
+			} else {
+				if p.tryTSCallTypeArgs(true) {
+					regexOK = false
+					condKw, afterFor, afterDot, prevAsync = false, false, false, false
+					continue
+				}
+				if prevAsync && !p.nlBefore && p.trySkipTSDefaultAsyncGeneric() {
+					regexOK = true
+					condKw, afterFor, afterDot, prevAsync = false, false, false, false
+					continue
+				}
 			}
 			p.next()
 			regexOK = true
+			condKw, afterFor, afterDot, prevAsync = false, false, false, false
+		case Dot, QuestionDot:
+			afterDot = true
+			regexOK = false
+			condKw, afterFor, prevAsync = false, false, false
+			p.next()
+		case KwIf, KwWhile, KwWith:
+			if !afterDot {
+				condKw = true
+				regexOK = true
+			} else {
+				condKw = false
+				regexOK = false
+			}
+			afterFor, afterDot, prevAsync = false, false, false
+			p.next()
+		case KwFor:
+			if !afterDot {
+				condKw = true
+				afterFor = true
+				regexOK = true
+			} else {
+				condKw = false
+				afterFor = false
+				regexOK = false
+			}
+			afterDot, prevAsync = false, false
+			p.next()
+		case KwAwait:
+			// Preserve condKw across `for await (...)`.
+			if !afterFor {
+				condKw = false
+			}
+			regexOK = !afterDot
+			afterFor, afterDot, prevAsync = false, false, false
+			p.next()
 		case Identifier:
 			if !regexOK && !p.nlBefore && (p.isIdent("as") || p.isIdent("satisfies")) {
 				isAs := p.val == "as"
@@ -2015,17 +2306,48 @@ func (p *parser) skipTSDefaultExprUntil(stopClose Token) {
 					p.skipTSType()
 				}
 				regexOK = false
+				condKw, afterFor, afterDot, prevAsync = false, false, false, false
 				continue
 			}
+			prevAsync = p.isIdent("async") && !afterDot
 			p.next()
 			regexOK = false
+			condKw, afterFor, afterDot = false, false, false
 		case PrivateIdent, EscapedWord, Number, BigInt, String, Regex,
 			KwThis, KwSuper, KwTrue, KwFalse, KwNull, Inc, Dec:
 			p.next()
 			regexOK = false
+			condKw, afterFor, afterDot, prevAsync = false, false, false, false
 		default:
 			p.next()
-			regexOK = true
+			regexOK = !afterDot
+			condKw, afterFor, afterDot, prevAsync = false, false, false, false
 		}
 	}
+}
+
+func (p *parser) trySkipTSDefaultAngle() bool {
+	if p.tryTS(tsRuleDefaultGenericArrow, func() bool {
+		p.skipTSTypeParams()
+		return p.tok == LParen
+	}) {
+		return true
+	}
+	return p.tryTS(tsRuleDefaultAngle, func() bool {
+		p.expectTSLt()
+		if p.tok == KwConst {
+			p.next()
+		} else {
+			p.skipTSType()
+		}
+		p.expectTSGt()
+		return true
+	})
+}
+
+func (p *parser) trySkipTSDefaultAsyncGeneric() bool {
+	return p.tryTS(tsRuleDefaultAsyncGeneric, func() bool {
+		p.skipTSTypeParams()
+		return p.tok == LParen
+	})
 }

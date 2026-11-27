@@ -379,10 +379,15 @@ func scanRun(r *Realm, set *[256]uint8, b []byte) (int, error) {
 		}
 		n += k
 		if k < len(c) || len(c) == len(b) {
+			if r.lazy != nil && r.lazy.stepMax > 0 && k >= interruptStride {
+				if err := r.chargeStepSlow(int64(k) / interruptStride); err != nil {
+					return n, err
+				}
+			}
 			return n, nil
 		}
 		b = b[len(c):]
-		if err := r.CheckInterrupt(); err != nil {
+		if err := r.checkWork(runChunk / interruptStride); err != nil {
 			return n, err
 		}
 	}
