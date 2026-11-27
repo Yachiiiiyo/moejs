@@ -268,9 +268,9 @@ type bootstrapSlabs struct {
 // realm installs the deferred prototypes (Map, Set, Symbol, ...), Math and
 // Reflect on first touch (builtin_defer.go), outside the slabs.
 const (
-	bootstrapObjects     = 33  // 3168 B in the 3200-byte class
+	bootstrapObjects     = 33  // 1584 B in the 1664-byte class
 	bootstrapSlots       = 365 // 5840 B in the 6144-byte class
-	bootstrapFuncs       = 199 // 6 pages of 224-byte objects (5 would leave 17 to allocate)
+	bootstrapFuncs       = 199 // 35024 B in 5 pages of 176-byte objects
 	bootstrapShapes      = 273 // the 32768-byte class (the intrinsics make 274)
 	bootstrapTransitions = 255 // 8160 B in the 8192-byte class
 )
@@ -466,7 +466,7 @@ func buildSharedTemplate() {
 	sharedTpl = &sharedTemplate{
 		Intrinsics:        tpl.Intrinsics,
 		globalShape:       hot,
-		globalSlots:       tpl.Global.slots[:hot.count],
+		globalSlots:       tpl.Global.slotsSlice()[:hot.count],
 		globalThisSlot:    slot,
 		plainRoot:         tpl.plainRoot,
 		nullRoot:          tpl.nullProtoRoot,
@@ -487,11 +487,12 @@ func newSharedRealm() *Realm {
 	r := &Realm{Intrinsics: tpl.Intrinsics, sharedIntrinsics: true}
 	r.stackCapture, r.stackCaptureInto, r.stackFormat = defaultStackCapture, defaultStackCaptureInto, defaultStackFormat
 	r.nullProtoRoot, r.plainRoot, r.arrayRoot, r.funcShape = tpl.nullRoot, tpl.plainRoot, tpl.arrayRoot, tpl.funcShape
-	g := &Object{shape: tpl.globalShape, proto: r.ObjectPrototype, class: ClassObject, flags: flagExtensible | flagHasLazy, extra: extraKeepShape, internal: r}
+	g := &Object{shape: tpl.globalShape, proto: r.ObjectPrototype, class: ClassObject, flags: flagExtensible | flagHasLazy, extra: extraKeepShape, aux: r}
 	r.coldGlobals = 1<<len(coldGlobalKeys) - 1
-	g.slots = make([]Value, len(tpl.globalSlots), tpl.globalSlotsCap)
-	copy(g.slots, tpl.globalSlots)
-	g.slots[tpl.globalThisSlot] = ObjectValue(g)
+	slots := make([]Value, len(tpl.globalSlots), tpl.globalSlotsCap)
+	copy(slots, tpl.globalSlots)
+	slots[tpl.globalThisSlot] = ObjectValue(g)
+	g.setSlots(slots)
 	r.Global = g
 	return r
 }
@@ -559,7 +560,7 @@ func (r *Realm) shareObject(o *Object) {
 			prepareSharedString(fd.name)
 		}
 	}
-	if s, ok := o.internal.(*String); ok {
+	if s, ok := o.rawInternal().(*String); ok {
 		prepareSharedString(s)
 	}
 	o.flags |= flagShared | flagIsPrototype
@@ -584,9 +585,10 @@ func (r *Realm) initFunctionPrototype() {
 	fp.flags = flagExtensible | flagIsPrototype
 	fp.proto = r.ObjectPrototype
 	fp.shape = r.plainRoot.addProperty(r, lengthK, attrConfigurable).addProperty(r, nameK, attrConfigurable)
-	fp.slots = r.allocSlotsCap(4)
-	fp.slots = append(fp.slots, IntValue(0), StringValue(AtomEmpty))
-	fp.internal = &fo.fd
+	slots := r.allocSlotsCap(4)
+	slots = append(slots, IntValue(0), StringValue(AtomEmpty))
+	fp.setSlots(slots)
+	fp.aux = &fo.fd
 	fo.fd.kind = FuncNative
 	fo.fd.realm = r
 	fo.fd.name = AtomEmpty
@@ -618,24 +620,24 @@ func (r *Realm) newIntrinsic(class Class, proto *Object, nprops int) *Object {
 	r.markPrototype(proto)
 	o := r.newObject(class, r.rootShapeFor(proto))
 	o.flags |= flagIsPrototype
-	o.slots = r.allocSlotsCap(nprops)
+	o.setSlots(r.allocSlotsCap(nprops))
 	return o
 }
 
 func (r *Realm) initPrototypes() {
 	op := r.ObjectPrototype
-	op.slots = r.allocSlotsCap(8)
+	op.setSlots(r.allocSlotsCap(8))
 
 	r.ArrayPrototype = r.newIntrinsic(ClassArray, op, 4)
-	r.ArrayPrototype.internal = &ArrayData{lengthWritable: true}
+	r.ArrayPrototype.setRawInternal(&ArrayData{lengthWritable: true})
 	r.arrayRoot = r.rootShapeFor(r.ArrayPrototype)
 
 	r.StringPrototype = r.newIntrinsic(ClassString, op, 4)
-	r.StringPrototype.internal = emptyString
+	r.StringPrototype.setRawInternal(emptyString)
 	r.NumberPrototype = r.newIntrinsic(ClassNumber, op, 4)
-	r.NumberPrototype.internal = &primitiveWrapper{value: IntValue(0)}
+	r.NumberPrototype.setRawInternal(&primitiveWrapper{value: IntValue(0)})
 	r.BooleanPrototype = r.newIntrinsic(ClassBoolean, op, 4)
-	r.BooleanPrototype.internal = &primitiveWrapper{value: False()}
+	r.BooleanPrototype.setRawInternal(&primitiveWrapper{value: False()})
 
 	r.ErrorPrototype = r.newIntrinsic(ClassObject, op, 4)
 	r.errorProtos[KindError] = r.ErrorPrototype
@@ -694,7 +696,7 @@ func (r *Realm) newConstructor(name *String, length int, call NativeFunc, ctor N
 func (r *Realm) initGlobal() {
 	g := r.newObject(ClassObject, r.plainRoot)
 	g.KeepShape()
-	g.slots = r.allocSlotsCap(48)
+	g.setSlots(r.allocSlotsCap(48))
 	r.Global = g
 	// Shared realms bind the intrinsics read-only (lockdown model); mutable
 	// realms keep the spec's writable, configurable bindings.
@@ -737,17 +739,17 @@ func (r *Realm) allocSlotsCap(n int) []Value {
 // reallocation (used before bulk installs).
 func (o *Object) ReserveSlots(r *Realm, n int) {
 	o.mustBeMutable()
-	if o.flags&flagDict != 0 || cap(o.slots)-len(o.slots) >= n {
+	if o.flags&flagDict != 0 || int(o.slotCap)-int(o.slotLen) >= n {
 		return
 	}
-	ns := r.allocSlotsCap(len(o.slots) + n)
-	ns = append(ns, o.slots...)
-	o.slots = ns
+	ns := r.allocSlotsCap(int(o.slotLen) + n)
+	ns = append(ns, o.slotsSlice()...)
+	o.setSlots(ns)
 }
 
 // newFunctionObjectCap is newFunctionObject with extra slot capacity.
 func (r *Realm) newFunctionObjectCap(name *String, length int, kind FuncKind, capacity int) (*Object, *FunctionData) {
-	// A function object is one allocation of about 240 bytes. chargeNote
+	// A function object is one allocation of 192 bytes. chargeNote
 	// publishes an overrun; the object is still created so callers that
 	// cannot return an error keep a value until the next interrupt check.
 	r.chargeNote(allocFuncObject)
@@ -757,16 +759,18 @@ func (r *Realm) newFunctionObjectCap(name *String, length int, kind FuncKind, ca
 	o.proto = r.FunctionPrototype
 	o.class = ClassFunction
 	o.flags = flagExtensible
-	o.internal = &fo.fd
+	o.aux = &fo.fd
 	fo.fd.kind = kind
 	fo.fd.realm = r
 	fo.fd.name = name
+	var slots []Value
 	if capacity <= len(fo.slots) {
-		o.slots = fo.slots[:0]
+		slots = fo.slots[:0]
 	} else {
-		o.slots = r.allocSlotsCap(capacity)
+		slots = r.allocSlotsCap(capacity)
 	}
-	o.slots = append(o.slots, IntValue(length), StringValue(name))
+	slots = append(slots, IntValue(length), StringValue(name))
+	o.setSlots(slots)
 	return o, &fo.fd
 }
 
@@ -867,7 +871,7 @@ func (r *Realm) installOrReplace(target *Object, key PropertyKey, cell propCell)
 		target.addNamed(r, key, cell)
 		return
 	}
-	if _, ok := target.dict.lookup(key); ok {
+	if _, ok := target.dictPtr().lookup(key); ok {
 		target.replaceNamed(r, key, cell)
 		return
 	}

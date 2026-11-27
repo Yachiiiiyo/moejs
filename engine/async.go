@@ -43,7 +43,7 @@ func (r *Realm) asyncOp(fd *FunctionData, base int, w uint32, pc int) (int, erro
 		af := &asyncFunction{promise: r.newPromise()}
 		af.g = genFrame{fn: st.frames[st.nframes-1].fn, fd: fd, this: regs[a], state: genExecuting}
 		o := initObject(&af.obj, ClassObject, r.nullProtoRoot)
-		o.internal = af
+		o.aux = af
 		regs[a] = ObjectValue(o)
 	case bytecode.AsyncGenStart:
 		o, err := r.newAsyncGenerator(st.frames[st.nframes-1].fn, fd, regs[a])
@@ -52,7 +52,7 @@ func (r *Realm) asyncOp(fd *FunctionData, base int, w uint32, pc int) (int, erro
 		}
 		regs = st.stack[base:top:top]
 		regs[a] = ObjectValue(o)
-		g := &o.internal.(*asyncGenerator).g
+		g := &o.rawInternal().(*asyncGenerator).g
 		g.out = regs[a]
 		return pc, g.save(regs, pc)
 	case bytecode.Await:
@@ -63,7 +63,7 @@ func (r *Realm) asyncOp(fd *FunctionData, base int, w uint32, pc int) (int, erro
 		regs = st.stack[base:top:top]
 		var g *genFrame
 		var x promiseReactor
-		switch s := regs[b].AsObject().internal.(type) {
+		switch s := regs[b].AsObject().rawInternal().(type) {
 		case *asyncFunction:
 			g, x = &s.g, s
 			g.out = ObjectValue(s.promise)
@@ -77,18 +77,18 @@ func (r *Realm) asyncOp(fd *FunctionData, base int, w uint32, pc int) (int, erro
 		r.promiseReact(p, x)
 		return pc, g.save(regs, pc)
 	case bytecode.AsyncReturn:
-		af := regs[b].AsObject().internal.(*asyncFunction)
+		af := regs[b].AsObject().rawInternal().(*asyncFunction)
 		err := r.resolvePromiseErr(af.promise, regs[a])
 		regs = st.stack[base:top:top]
 		regs[a] = ObjectValue(af.promise)
 		return pc, err
 	case bytecode.AsyncThrow:
-		af := regs[b].AsObject().internal.(*asyncFunction)
+		af := regs[b].AsObject().rawInternal().(*asyncFunction)
 		r.rejectPromise(af.promise, regs[a])
 		regs = st.stack[base:top:top] // the rejection tracker may have run code
 		regs[a] = ObjectValue(af.promise)
 	case bytecode.AsyncYield:
-		ag := regs[b].AsObject().internal.(*asyncGenerator)
+		ag := regs[b].AsObject().rawInternal().(*asyncGenerator)
 		err := r.agCompleteStep(ag, regs[a], false, false)
 		regs = st.stack[base:top:top]
 		if err != nil {
@@ -147,13 +147,13 @@ func (r *Realm) resumeAwait(g *genFrame, v Value, rejected bool) (Value, error) 
 // %AsyncGeneratorPrototype%.
 func (r *Realm) makeAsyncFunction(o *Object) {
 	ai := r.asyncIntr()
-	if o.internal.(*FunctionData).code.Generator {
+	if o.funcData().code.Generator {
 		o.proto = ai.AsyncGeneratorFunctionPrototype
 		o.shape = r.rootShapeFor(o.proto).
 			addProperty(r, StringKey(AtomLength), attrConfigurable).
 			addProperty(r, StringKey(AtomName), attrConfigurable).
 			addProperty(r, StringKey(AtomPrototype), attrWritable)
-		o.slots = append(o.slots, ObjectValue(r.NewObjectWithProto(ai.AsyncGeneratorPrototype)))
+		o.appendSlot(ObjectValue(r.NewObjectWithProto(ai.AsyncGeneratorPrototype)))
 		return
 	}
 	o.proto = ai.AsyncFunctionPrototype
@@ -248,5 +248,5 @@ func installAsyncIntrinsics(r *Realm, ai *asyncIntrinsics) {
 	ai.AsyncFunction, ai.AsyncFunctionPrototype = af, afp
 	ai.AsyncGeneratorFunction, ai.AsyncGeneratorFunctionPrototype, ai.AsyncGeneratorPrototype = agf, agfp, agp
 	ai.AsyncIteratorPrototype, ai.AsyncFromSyncIteratorPrototype = aip, afsp
-	ai.asyncFromSyncNext = afsp.slots[next].AsObject()
+	ai.asyncFromSyncNext = afsp.slotAt(next).AsObject()
 }

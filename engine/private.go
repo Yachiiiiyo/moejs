@@ -80,23 +80,24 @@ func definePrivateMethod(pn *PrivateName, fn *Object, owner Value, flags uint32)
 func (o *Object) privateSlot(pn *PrivateName) *Value {
 	if o.flags&flagDict == 0 {
 		if o.shape == pn.shape {
-			return &o.slots[pn.slot]
+			return o.slotPtrAt(pn.slot)
 		}
 		slot, _, ok := o.shape.Lookup(PrivateKey(pn))
 		if !ok {
 			return nil
 		}
 		pn.shape, pn.slot = o.shape, slot
-		return &o.slots[slot]
+		return o.slotPtrAt(slot)
 	}
-	if o.dict == nil {
+	d := o.dictPtr()
+	if d == nil {
 		// A host placeholder (hostlazy.go), which has no private elements:
 		// addPrivate materializes it. One that became a prototype or a
 		// WeakMap key has a dictProps (its root, its weak entries) without
 		// properties, and the lookup below finds nothing either.
 		return nil
 	}
-	c, ok := o.dict.lookup(PrivateKey(pn))
+	c, ok := d.lookup(PrivateKey(pn))
 	if !ok {
 		return nil
 	}

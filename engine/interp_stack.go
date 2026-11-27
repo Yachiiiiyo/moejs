@@ -75,7 +75,7 @@ func captureStackInto(r *Realm, buf []StackFrame, skip *Object, limit int) []Sta
 		return nil
 	}
 	w := stackWalk{skip: skip, limit: limit}
-	if callee, recv, flags, ok := r.callSite(n - 1); ok && callee.internal.(*FunctionData).isNative() {
+	if callee, recv, flags, ok := r.callSite(n - 1); ok && callee.funcData().isNative() {
 		w.add(StackFrame{Fn: callee, Recv: recv, Flags: flags})
 	}
 	for j := n - 1; j >= 0 && !w.full(); j-- {
@@ -87,7 +87,7 @@ func captureStackInto(r *Realm, buf []StackFrame, skip *Object, limit int) []Sta
 				switch {
 				case callee == fr.fn:
 					f.Recv, f.Flags = recv, flags
-				case callee.internal.(*FunctionData).isNative():
+				case callee.funcData().isNative():
 					native = StackFrame{Fn: callee, Recv: recv, Flags: flags}
 				}
 			}
@@ -99,7 +99,7 @@ func captureStackInto(r *Realm, buf []StackFrame, skip *Object, limit int) []Sta
 			w.add(native)
 		}
 	}
-	if w.n == 0 || w.skip != nil && w.skip.class == ClassFunction && !w.skip.internal.(*FunctionData).isNative() {
+	if w.n == 0 || w.skip != nil && w.skip.class == ClassFunction && !w.skip.funcData().isNative() {
 		return nil
 	}
 	if cap(buf) < w.n {
@@ -153,7 +153,7 @@ func (r *Realm) callSite(i int) (callee, recv *Object, flags uint32, ok bool) {
 	if fr.fn == nil {
 		return nil, nil, 0, false
 	}
-	code := fr.fn.internal.(*FunctionData).code
+	code := fr.fn.funcData().code
 	if code == nil || int(fr.pc) >= len(code.Code) {
 		return nil, nil, 0, false
 	}
@@ -184,7 +184,7 @@ func (r *Realm) callSite(i int) (callee, recv *Object, flags uint32, ok bool) {
 			return nil, nil, 0, false
 		}
 		callee = this.AsObject()
-		fd = callee.internal.(*FunctionData)
+		fd = callee.funcData()
 		this = Undefined()
 		if uint8(w>>16) > 0 && a+2 < len(st.stack) {
 			this = st.stack[a+2]
@@ -200,7 +200,7 @@ func (r *Realm) callSite(i int) (callee, recv *Object, flags uint32, ok bool) {
 			return nil, nil, 0, false
 		}
 		callee = st.stack[a+2].AsObject()
-		fd = callee.internal.(*FunctionData)
+		fd = callee.funcData()
 		this = Undefined()
 		if argc > 1 && a+3 < len(st.stack) {
 			this = st.stack[a+3]
@@ -208,7 +208,7 @@ func (r *Realm) callSite(i int) (callee, recv *Object, flags uint32, ok bool) {
 	}
 	for fd.kind == FuncBound {
 		callee, this = fd.bound().target, fd.thisValue
-		fd = callee.internal.(*FunctionData)
+		fd = callee.funcData()
 	}
 	if construct {
 		if !fd.IsConstructor() {
@@ -237,7 +237,7 @@ func (r *Realm) isReflectCall(fn *Object, fd *FunctionData) bool {
 // atCtorEntry reports whether frame fr is at the CtorEntry of a class
 // constructor, which throws when the class is called without new.
 func atCtorEntry(fr *frameInfo) bool {
-	code := fr.fn.internal.(*FunctionData).code
+	code := fr.fn.funcData().code
 	return code != nil && int(fr.pc) < len(code.Code) && bytecode.Op(code.Code[fr.pc]) == bytecode.CtorEntry
 }
 
@@ -302,7 +302,7 @@ func (r *Realm) stackTraceLimit() (int, bool) {
 	var v Value
 	var ok bool
 	if s := ctor.shape; ctor.flags&(flagDict|flagHasLazy) == 0 && s.key == key && s.attrs&(attrAccessor|attrLazy) == 0 {
-		v, ok = ctor.slots[s.slot], true
+		v, ok = ctor.slotAt(s.slot), true
 	} else {
 		v, ok = lookupDataNoThrow(ctor, key)
 	}
@@ -424,13 +424,14 @@ func peekOwnCell(o *Object, key PropertyKey) (propCell, bool) {
 	}
 	if key.IsIndex() {
 		i := key.Index()
-		if int(i) < len(o.elements) {
-			if v := o.elements[i]; !v.IsHole() {
+		elems := o.elementsSlice()
+		if int(i) < len(elems) {
+			if v := elems[i]; !v.IsHole() {
 				return propCell{value: v, attrs: o.elementAttrs()}, true
 			}
 		}
-		if o.dict != nil && o.dict.sparse != nil {
-			c, ok := o.dict.sparse[i]
+		if d := o.dictPtr(); d != nil && d.sparse != nil {
+			c, ok := d.sparse[i]
 			return c, ok
 		}
 		return propCell{}, false
@@ -443,12 +444,13 @@ func peekOwnCell(o *Object, key PropertyKey) (propCell, bool) {
 		if !ok || attrs&attrLazy != 0 {
 			return propCell{}, false
 		}
-		return propCell{value: o.slots[slot], attrs: attrs}, true
+		return propCell{value: o.slotAt(slot), attrs: attrs}, true
 	}
-	if o.dict == nil {
+	d := o.dictPtr()
+	if d == nil {
 		return propCell{}, false
 	}
-	c, ok := o.dict.lookup(key)
+	c, ok := d.lookup(key)
 	if !ok || c.attrs&attrLazy != 0 {
 		return propCell{}, false
 	}
@@ -605,7 +607,7 @@ func (r *Realm) inferMethodName(start, fn *Object, steps *int) string {
 				if p.attrs&(attrEnumerable|attrLazy) != attrEnumerable || !p.key.IsString() {
 					continue
 				}
-				if holdsFunction(propCell{value: obj.slots[i], attrs: p.attrs}, fn) {
+				if holdsFunction(propCell{value: obj.slotAt(uint32(i)), attrs: p.attrs}, fn) {
 					if have && found != p.key {
 						return ""
 					}
@@ -614,14 +616,15 @@ func (r *Realm) inferMethodName(start, fn *Object, steps *int) string {
 			}
 			continue
 		}
-		if obj.dict == nil {
+		d := obj.dictPtr()
+		if d == nil {
 			continue
 		}
-		for i := range obj.dict.entries {
+		for i := range d.entries {
 			if r.stackStep(steps) {
 				return ""
 			}
-			e := &obj.dict.entries[i]
+			e := &d.entries[i]
 			if !e.live || e.cell.attrs&attrEnumerable == 0 || !e.key.IsString() {
 				continue
 			}

@@ -269,14 +269,17 @@ func (r *Realm) newErrorObjectSkip(proto *Object, message Value, skip *Object) *
 	o.proto = proto
 	o.class = ClassError
 	o.flags = flagExtensible
-	o.internal = &eo.data
-	o.slots = eo.slots[:0:2]
+	o.aux = &eo.data
+	k := 0
 	if !message.IsUndefined() {
 		shape = shape.addProperty(r, StringKey(AtomMessage), attrHidden)
-		o.slots = append(o.slots, message)
+		eo.slots[k] = message
+		k++
 	}
 	shape = shape.addProperty(r, StringKey(AtomStack), attrConfigurable|attrAccessor)
-	o.slots = append(o.slots, accessorValue(r.errorStackAccessor))
+	eo.slots[k] = accessorValue(r.errorStackAccessor)
+	k++
+	o.setSlots(eo.slots[:k:2])
 	o.shape = shape
 	if r.stackCaptureInto != nil {
 		if limit, ok := r.stackTraceLimit(); ok {
@@ -296,7 +299,7 @@ func (r *Realm) newErrorObjectSkip(proto *Object, message Value, skip *Object) *
 // ErrorData returns the payload of an error object created by the engine,
 // or nil.
 func (o *Object) ErrorData() *ErrorData {
-	ed, _ := o.internal.(*ErrorData)
+	ed, _ := o.rawInternal().(*ErrorData)
 	return ed
 }
 

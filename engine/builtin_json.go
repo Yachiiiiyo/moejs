@@ -166,19 +166,20 @@ const jsonStackMax = 256
 
 func (p *jsonParser) parse(text *String) (Value, error) {
 	if text.kind == strASCII {
-		return p.parseText(text.s)
+		return p.parseText(text.asciiStr())
 	}
 	if text.kind == strLazy && (text.lazyFlags&lazyValidUTF8 != 0 || text.lazyFlags&lazySrcMask == lazySrcWTF8) {
-		return p.parseText(text.s)
+		return p.parseText(text.lazySrc())
 	}
 	f := text.flatten()
 	if f.kind == strASCII {
-		return p.parseText(f.s)
+		return p.parseText(f.asciiStr())
 	}
-	if err := p.r.charge(int64(len(f.u)) + int64(len(f.u))/2); err != nil {
+	u := f.utf16Slice()
+	if err := p.r.charge(int64(len(u)) + int64(len(u))/2); err != nil {
 		return Undefined(), err
 	}
-	return p.parseText(wtf8FromUTF16(f.u))
+	return p.parseText(wtf8FromUTF16(u))
 }
 
 // parseText parses src, ASCII or WTF-8; the strings of the result may alias
@@ -424,7 +425,7 @@ func (p *jsonParser) str() (*String, error) {
 // literal with no escapes, charging decoded UTF-16 storage upfront when a
 // budget is active.
 func (p *jsonParser) lazyPlainWTF8(lit string) (*String, error) {
-	if int64(len(lit)) > int64(maxStringLength)*3 {
+	if int64(len(lit)) > int64(maxStringLength)*3 || int64(len(lit)) > maxLazySrcLen {
 		return nil, p.r.invalidStringLength()
 	}
 	n, hasLone := countWTF8Units(lit)
@@ -440,7 +441,8 @@ func (p *jsonParser) lazyPlainWTF8(lit string) (*String, error) {
 	if hasLone {
 		flags = lazySrcWTF8
 	}
-	return &String{s: lit, n: int32(n), kind: strLazy, lazyFlags: flags}, nil
+	res := makeLazyString(lit, int32(n), flags)
+	return &res, nil
 }
 
 // strSlow validates a JSON string literal from the first escape at i and
@@ -490,7 +492,12 @@ func (p *jsonParser) strSlow(start, i int, allASCII bool) (*String, error) {
 			if allASCII {
 				flags |= lazyASCII
 			}
-			return &String{s: src[start:i], n: int32(n), kind: strLazy, lazyFlags: flags}, nil
+			lit := src[start:i]
+			if int64(len(lit)) > maxLazySrcLen {
+				return decodeLazyJSON(lit, n, allASCII), nil
+			}
+			res := makeLazyString(lit, int32(n), flags)
+			return &res, nil
 		}
 		i++ // the backslash
 		if i >= len(src) {
@@ -749,7 +756,7 @@ func (r *Realm) buildJSONObject(keys []PropertyKey, vals []Value) (*Object, erro
 		o, slots = new(Object), make([]Value, len(vals))
 	}
 	copy(slots, vals)
-	o.slots = slots
+	o.setSlots(slots)
 	return initObject(o, ClassObject, shape), nil
 }
 
@@ -1291,19 +1298,20 @@ const lowerHex = "0123456789abcdef"
 // the interrupt flag is checked every interruptStride units of a long string.
 func (js *jsonStringifier) quote(s *String) error {
 	if s.kind == strLazy {
+		src := s.lazySrc()
 		if s.lazyFlags&lazyJSONPlain != 0 {
 			if js.raw {
-				if err := js.checkQuoteBound(len(s.s)+2, false); err != nil {
+				if err := js.checkQuoteBound(len(src)+2, false); err != nil {
 					return err
 				}
 				js.sb.WriteASCII('"')
-				writeASCIIString(&js.sb, s.s)
+				writeASCIIString(&js.sb, src)
 			} else {
 				if err := js.checkQuoteBound(int(s.n)+2, true); err != nil {
 					return err
 				}
 				js.sb.WriteASCII('"')
-				if err := js.quoteLazyPlainUTF16(s.s, int(s.n)); err != nil {
+				if err := js.quoteLazyPlainUTF16(src, int(s.n)); err != nil {
 					return err
 				}
 			}
@@ -1311,11 +1319,11 @@ func (js *jsonStringifier) quote(s *String) error {
 			return nil
 		}
 		if js.raw && s.lazyFlags&lazyValidUTF8 != 0 {
-			if err := js.checkQuoteBound(len(s.s)+2, false); err != nil {
+			if err := js.checkQuoteBound(len(src)+2, false); err != nil {
 				return err
 			}
 			js.sb.WriteASCII('"')
-			if err := js.quoteASCII(s.s); err != nil {
+			if err := js.quoteASCII(src); err != nil {
 				return err
 			}
 			js.sb.WriteASCII('"')
@@ -1336,13 +1344,13 @@ func (js *jsonStringifier) quote(s *String) error {
 	var err error
 	switch {
 	case f.jsonPlain:
-		writeASCIIString(&js.sb, f.s)
+		writeASCIIString(&js.sb, f.asciiStr())
 	case f.kind == strASCII:
-		err = js.quoteASCII(f.s)
+		err = js.quoteASCII(f.asciiStr())
 	case js.raw:
-		err = js.quoteUTF8(f.u)
+		err = js.quoteUTF8(f.utf16Slice())
 	default:
-		err = js.quoteUTF16(f.u)
+		err = js.quoteUTF16(f.utf16Slice())
 	}
 	if err != nil {
 		return err
@@ -1428,7 +1436,7 @@ func (js *jsonStringifier) object(o *Object) error {
 	if o.flags&flagHasLazy != 0 {
 		o.materializeHost()
 	}
-	if !js.hasList && o.flags&(flagDict|flagHasLazy) == 0 && len(o.elements) == 0 && (o.dict == nil || o.dict.sparse == nil) && o.class != ClassString && o.class != ClassProxy && o.class != ClassTypedArray {
+	if !js.hasList && o.flags&(flagDict|flagHasLazy) == 0 && o.hasNoElements() && o.class != ClassString && o.class != ClassProxy && o.class != ClassTypedArray {
 		// Fast path: plain shape-mode object without indexed properties.
 		// The shape's property list is the spec's key snapshot; slots are
 		// read directly while the shape is unchanged and through [[Get]]
@@ -1444,7 +1452,7 @@ func (js *jsonStringifier) object(o *Object) error {
 			}
 			var v Value
 			if o.shape == shape && p.attrs&attrAccessor == 0 {
-				v = o.slots[i]
+				v = o.slotAt(uint32(i))
 			} else {
 				if err := js.own(); err != nil { // a getter
 					return err
@@ -1590,8 +1598,8 @@ func (js *jsonStringifier) array(o *Object) error {
 			js.newline(level)
 		}
 		var v Value
-		if i < int64(len(o.elements)) && !o.elements[i].IsHole() {
-			v = o.elements[i]
+		if elems := o.elementsSlice(); i < int64(len(elems)) && !elems[i].IsHole() {
+			v = elems[i]
 		} else {
 			if err = js.own(); err != nil { // a getter, of the element or a prototype's, a proxy's trap
 				return err

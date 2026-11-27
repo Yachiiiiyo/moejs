@@ -127,7 +127,7 @@ func (r *Realm) IsForeign(v Value) bool {
 		var fd *FunctionData
 		switch o.class {
 		case ClassFunction:
-			fd, _ = o.internal.(*FunctionData)
+			fd, _ = o.rawInternal().(*FunctionData)
 			if fd != nil && fd.kind == FuncBound {
 				b, _ := fd.data.(*boundFunc)
 				if b == nil {
@@ -140,7 +140,8 @@ func (r *Realm) IsForeign(v Value) bool {
 			// A callable proxy's state hangs off its function payload; a
 			// module namespace has none.
 			var pd *proxyData
-			if pf, ok := o.internal.(*FunctionData); ok {
+			raw := o.rawInternal()
+			if pf, ok := raw.(*FunctionData); ok {
 				// A callable proxy of another realm runs that realm's
 				// traps, whatever its target: foreign.
 				if pf.realm != nil && pf.realm != r {
@@ -148,7 +149,7 @@ func (r *Realm) IsForeign(v Value) bool {
 				}
 				pd, _ = pf.data.(*proxyData)
 			} else {
-				pd, _ = o.internal.(*proxyData)
+				pd, _ = raw.(*proxyData)
 			}
 			if pd == nil || pd.target == nil {
 				return false
@@ -156,11 +157,11 @@ func (r *Realm) IsForeign(v Value) bool {
 			o = pd.target
 			continue
 		case ClassGenerator:
-			if g, _ := o.internal.(*genFrame); g != nil {
+			if g, _ := o.rawInternal().(*genFrame); g != nil {
 				fd = g.fd
 			}
 		case ClassAsyncGenerator:
-			if g, _ := o.internal.(*asyncGenerator); g != nil {
+			if g, _ := o.rawInternal().(*asyncGenerator); g != nil {
 				fd = g.g.fd
 			}
 		default:
@@ -206,7 +207,7 @@ func (fd *FunctionData) IsConstructor() bool {
 	case FuncNative:
 		return fd.data != nil
 	case FuncBound:
-		return fd.bound().target.internal.(*FunctionData).IsConstructor()
+		return fd.bound().target.funcData().IsConstructor()
 	case FuncProxy:
 		return fd.data.(*proxyData).ctor
 	}
@@ -376,7 +377,7 @@ func IsConstructor(v Value) bool {
 	if !IsCallable(v) {
 		return false
 	}
-	fd, _ := v.AsObject().internal.(*FunctionData)
+	fd, _ := v.AsObject().rawInternal().(*FunctionData)
 	return fd != nil && fd.IsConstructor()
 }
 
@@ -390,7 +391,7 @@ func (r *Realm) Call(fn Value, this Value, args []Value) (Value, error) {
 
 // CallObject calls a function object known to be callable.
 func (r *Realm) CallObject(fn *Object, this Value, args []Value) (Value, error) {
-	fd := fn.internal.(*FunctionData)
+	fd := fn.funcData()
 	if r.callDepth >= r.callDepthLimit() {
 		return Undefined(), r.RangeError("Maximum call stack size exceeded")
 	}
@@ -439,7 +440,7 @@ func (r *Realm) Construct(fn Value, args []Value, newTarget *Object) (Value, err
 	if newTarget == nil {
 		newTarget = f
 	}
-	fd := f.internal.(*FunctionData)
+	fd := f.funcData()
 	if r.callDepth >= r.callDepthLimit() {
 		return Undefined(), r.RangeError("Maximum call stack size exceeded")
 	}
@@ -520,20 +521,20 @@ func (r *Realm) initFunction(o *Object, fd *FunctionData, slots []Value, name *S
 	o.proto = r.FunctionPrototype
 	o.class = ClassFunction
 	o.flags = flagExtensible
-	o.internal = fd
+	o.aux = fd
 	fd.kind = kind
 	fd.realm = r
 	fd.name = name
 	slots[0] = IntValue(length)
 	slots[1] = StringValue(name)
-	o.slots = slots
+	o.setSlots(slots)
 }
 
 // setFunctionName implements SetFunctionName on a function the Closure op
 // just created (its `name` is still an own data property): object-literal
 // methods with computed keys are named after the evaluated key.
 func (r *Realm) setFunctionName(fn *Object, name *String) {
-	fn.internal.(*FunctionData).name = name
+	fn.funcData().name = name
 	if p, attrs, ok := fn.lookupNamed(StringKey(AtomName)); ok && attrs&attrAccessor == 0 {
 		*p = StringValue(name)
 	}
@@ -633,7 +634,7 @@ func (r *Realm) NewBoundFunction(target *Object, boundThis Value, boundArgs []Va
 	bo := &boundFuncObject{}
 	o, fd := &bo.obj, &bo.fd
 	r.initFunction(o, fd, bo.slots[:], name, 0, FuncBound)
-	o.slots[0] = length
+	bo.slots[0] = length
 	bo.bound.target = target
 	fd.thisValue = boundThis
 	if len(boundArgs) != 0 {

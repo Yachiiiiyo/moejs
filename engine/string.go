@@ -6,14 +6,15 @@ import (
 	"sync/atomic"
 	"unicode/utf16"
 	"unicode/utf8"
+	"unsafe"
 )
 
 // String kinds (String.kind). Immutable after construction.
 const (
-	strASCII uint8 = iota // s holds bytes < 0x80; byte index == code unit index
-	strUTF16              // u holds code units, at least one >= 0x80
-	strRope               // left/right children; resolved lazily via atomic flat pointer
-	strLazy               // s holds immutable source UTF-8/WTF-8/JSON bytes; decoded lazily via flat
+	strASCII uint8 = iota // p1 holds *byte (< 0x80), len n; byte index == code unit index
+	strUTF16              // p1 holds *uint16, len n, at least one >= 0x80
+	strRope               // p1/p2 hold left/right *String children; resolved lazily via atomic flat pointer
+	strLazy               // p1 holds *byte of immutable source UTF-8/WTF-8/JSON bytes, len srcLen; decoded lazily via flat
 )
 
 // ropeThreshold is the combined length at or above which Concat builds a
@@ -34,17 +35,18 @@ var maxStringLength = MaxStringLength
 
 // String is an immutable JavaScript string (a UTF-16 code unit sequence).
 // Strings are shared freely across goroutines; all structural fields
-// (kind, s, u, left, right, n, atom, numeric, jsonPlain, lazyFlags) are
+// (p1, p2, n, srcLen, atom, kind, numeric, jsonPlain, lazyFlags) are
 // immutable after construction. The only post-construction writes are the
 // one-time atomic publication of flat (for strRope/strLazy) and hash, both
 // of which are race-free and preserve the logical value.
+//
+// Size: 48 bytes (3 GC pointer words + 20 bytes scalar + 4 bytes padding).
 type String struct {
-	s         string                 // strASCII payload, or strLazy source bytes
-	u         []uint16               // strUTF16 payload (never all-ASCII)
-	left      *String                // strRope children (immutable)
-	right     *String                // strRope children (immutable)
+	p1        unsafe.Pointer         // strASCII/strLazy: *byte; strUTF16: *uint16; strRope: *String (left)
+	p2        unsafe.Pointer         // strRope: *String (right); nil otherwise
 	flat      atomic.Pointer[String] // strRope/strLazy cached flat *String (strASCII or strUTF16)
-	n         int32                  // length in code units
+	n         int32                  // length in UTF-16 code units
+	srcLen    uint32                 // strLazy: byte length of source string; otherwise 0
 	hash      uint32                 // 0 = not computed; accessed atomically
 	atom      uint32                 // 0 = not interned
 	kind      uint8
@@ -58,6 +60,71 @@ type String struct {
 	jsonPlain bool
 	// lazyFlags holds immutable encoding and fast-path flags for strLazy.
 	lazyFlags uint8
+}
+
+// asciiStr returns the Go string view of a strASCII String.
+func (s *String) asciiStr() string {
+	return unsafe.String((*byte)(s.p1), int(s.n))
+}
+
+// lazySrc returns the Go string source bytes of a strLazy String.
+func (s *String) lazySrc() string {
+	return unsafe.String((*byte)(s.p1), int(s.srcLen))
+}
+
+// utf16Slice returns the UTF-16 code-unit slice of a strUTF16 String.
+func (s *String) utf16Slice() []uint16 {
+	return unsafe.Slice((*uint16)(s.p1), int(s.n))
+}
+
+// ropeLeft returns the left child of a strRope String.
+func (s *String) ropeLeft() *String { return (*String)(s.p1) }
+
+// ropeRight returns the right child of a strRope String.
+func (s *String) ropeRight() *String { return (*String)(s.p2) }
+
+func makeASCIIString(g string) String {
+	return String{
+		p1:   unsafe.Pointer(unsafe.StringData(g)),
+		n:    int32(len(g)),
+		kind: strASCII,
+	}
+}
+
+func makeASCIIStringPlain(g string) String {
+	return String{
+		p1:        unsafe.Pointer(unsafe.StringData(g)),
+		n:         int32(len(g)),
+		kind:      strASCII,
+		jsonPlain: true,
+	}
+}
+
+func makeUTF16String(u []uint16) String {
+	return String{
+		p1:   unsafe.Pointer(unsafe.SliceData(u)),
+		n:    int32(len(u)),
+		kind: strUTF16,
+	}
+}
+
+func makeRopeString(left, right *String, n int32) String {
+	return String{
+		p1:   unsafe.Pointer(left),
+		p2:   unsafe.Pointer(right),
+		n:    n,
+		kind: strRope,
+	}
+}
+
+func makeLazyString(src string, n int32, flags uint8) String {
+	return String{
+		p1:        unsafe.Pointer(unsafe.StringData(src)),
+		n:         n,
+		srcLen:    uint32(len(src)),
+		kind:      strLazy,
+		lazyFlags: flags,
+	}
 }
 
 // emptyString is the shared "" value.
@@ -74,10 +141,12 @@ func FromGoString(s string) *String {
 		return emptyString
 	}
 	if isASCII(s) {
-		return &String{s: s, n: int32(len(s)), kind: strASCII}
+		res := makeASCIIString(s)
+		return &res
 	}
 	u := appendUTF16(make([]uint16, 0, len(s)), s)
-	return &String{u: u, n: int32(len(u)), kind: strUTF16}
+	res := makeUTF16String(u)
+	return &res
 }
 
 // appendUTF16 appends the UTF-16 encoding of the UTF-8 string s to u
@@ -102,14 +171,16 @@ func FromUTF16(u []uint16) *String {
 	}
 	for _, c := range u {
 		if c >= 0x80 {
-			return &String{u: u, n: int32(len(u)), kind: strUTF16}
+			res := makeUTF16String(u)
+			return &res
 		}
 	}
 	b := make([]byte, len(u))
 	for i, c := range u {
 		b[i] = byte(c)
 	}
-	return &String{s: string(b), n: int32(len(b)), kind: strASCII}
+	res := makeASCIIString(bytesToString(b))
+	return &res
 }
 
 // asciiString wraps a Go string already known to be ASCII.
@@ -117,7 +188,8 @@ func asciiString(s string) *String {
 	if len(s) == 0 {
 		return emptyString
 	}
-	return &String{s: s, n: int32(len(s)), kind: strASCII}
+	res := makeASCIIString(s)
+	return &res
 }
 
 // Len returns the length in UTF-16 code units.
@@ -143,22 +215,22 @@ func (s *String) IsInterned() bool { return s.atom != 0 }
 func (s *String) At(i int) uint16 {
 	switch s.kind {
 	case strASCII:
-		return uint16(s.s[i])
+		return uint16(s.asciiStr()[i])
 	case strUTF16:
-		return s.u[i]
+		return s.utf16Slice()[i]
 	}
 	f := s.flatten()
 	if f.kind == strASCII {
-		return uint16(f.s[i])
+		return uint16(f.asciiStr()[i])
 	}
-	return f.u[i]
+	return f.utf16Slice()[i]
 }
 
 // ASCII returns the underlying Go string and true when the string is ASCII.
 func (s *String) ASCII() (string, bool) {
 	switch s.kind {
 	case strASCII:
-		return s.s, true
+		return s.asciiStr(), true
 	case strUTF16:
 		return "", false
 	case strLazy:
@@ -168,7 +240,7 @@ func (s *String) ASCII() (string, bool) {
 	}
 	f := s.flatten()
 	if f.kind == strASCII {
-		return f.s, true
+		return f.asciiStr(), true
 	}
 	return "", false
 }
@@ -178,11 +250,12 @@ func (s *String) ASCII() (string, bool) {
 func (s *String) UTF16() []uint16 {
 	f := s.flatten()
 	if f.kind == strUTF16 {
-		return f.u
+		return f.utf16Slice()
 	}
-	u := make([]uint16, len(f.s))
-	for i := range len(f.s) {
-		u[i] = uint16(f.s[i])
+	str := f.asciiStr()
+	u := make([]uint16, len(str))
+	for i := range len(str) {
+		u[i] = uint16(str[i])
 	}
 	return u
 }
@@ -192,16 +265,16 @@ func (s *String) UTF16() []uint16 {
 // U+FFFD.
 func (s *String) GoString() string {
 	if s.kind == strASCII {
-		return s.s
+		return s.asciiStr()
 	}
 	if s.kind == strLazy && s.lazyFlags&lazyValidUTF8 != 0 {
-		return s.s
+		return s.lazySrc()
 	}
 	f := s.flatten()
 	if f.kind == strASCII {
-		return f.s
+		return f.asciiStr()
 	}
-	return utf16ToGoString(f.u)
+	return utf16ToGoString(f.utf16Slice())
 }
 
 // wtf8 is GoString with lone surrogates encoded as WTF-8 three-byte
@@ -209,16 +282,16 @@ func (s *String) GoString() string {
 // literals keep them (fromWTF8Text).
 func (s *String) wtf8() string {
 	if s.kind == strASCII {
-		return s.s
+		return s.asciiStr()
 	}
 	if s.kind == strLazy && (s.lazyFlags&lazyValidUTF8 != 0 || s.lazyFlags&lazySrcMask == lazySrcWTF8) {
-		return s.s
+		return s.lazySrc()
 	}
 	f := s.flatten()
 	if f.kind == strASCII {
-		return f.s
+		return f.asciiStr()
 	}
-	return wtf8FromUTF16(f.u)
+	return wtf8FromUTF16(f.utf16Slice())
 }
 
 func utf16ToGoString(u []uint16) string {
@@ -289,7 +362,7 @@ func (s *String) flattenRope() *String {
 				}
 				continue
 			}
-			stack = append(stack, cur.right, cur.left)
+			stack = append(stack, cur.ropeRight(), cur.ropeLeft())
 		case strUTF16:
 			ascii = false
 		case strLazy:
@@ -307,17 +380,18 @@ func (s *String) flattenRope() *String {
 			switch cur.kind {
 			case strRope:
 				if f := cur.flat.Load(); f != nil {
-					b = append(b, f.s...)
+					b = append(b, f.asciiStr()...)
 					continue
 				}
-				stack = append(stack, cur.right, cur.left)
+				stack = append(stack, cur.ropeRight(), cur.ropeLeft())
 			case strLazy:
-				b = append(b, cur.flatten().s...)
+				b = append(b, cur.flatten().asciiStr()...)
 			default:
-				b = append(b, cur.s...)
+				b = append(b, cur.asciiStr()...)
 			}
 		}
-		return &String{s: bytesToString(b), n: s.n, kind: strASCII}
+		res := makeASCIIString(bytesToString(b))
+		return &res
 	}
 	u := make([]uint16, 0, s.n)
 	stack = append(stack[:0], s)
@@ -330,18 +404,20 @@ func (s *String) flattenRope() *String {
 				u = appendUnits(u, f)
 				continue
 			}
-			stack = append(stack, cur.right, cur.left)
+			stack = append(stack, cur.ropeRight(), cur.ropeLeft())
 		case strASCII:
-			for i := range len(cur.s) {
-				u = append(u, uint16(cur.s[i]))
+			str := cur.asciiStr()
+			for i := range len(str) {
+				u = append(u, uint16(str[i]))
 			}
 		case strUTF16:
-			u = append(u, cur.u...)
+			u = append(u, cur.utf16Slice()...)
 		case strLazy:
 			u = appendLazyUnits(u, cur)
 		}
 	}
-	return &String{u: u, n: s.n, kind: strUTF16}
+	res := makeUTF16String(u)
+	return &res
 }
 
 // Concat returns a + b, building a rope when the result is long. A result
@@ -384,30 +460,33 @@ func (r *Realm) Concat(a, b *String) (*String, error) {
 		return nil, err
 	}
 	if n >= ropeThreshold {
-		return &String{left: a, right: b, n: int32(n), kind: strRope}, nil
+		res := makeRopeString(a, b, int32(n))
+		return &res, nil
 	}
 	af, bf := a.flatten(), b.flatten()
 	if af.kind == strASCII && bf.kind == strASCII {
 		// n < ropeThreshold <= smallASCIIMax: header and bytes share one
 		// allocation.
 		s, buf := newASCIIBuf(n)
-		copy(buf[copy(buf, af.s):], bf.s)
+		copy(buf[copy(buf, af.asciiStr()):], bf.asciiStr())
 		return s, nil
 	}
 	u := make([]uint16, 0, n)
 	u = appendUnits(u, af)
 	u = appendUnits(u, bf)
-	return &String{u: u, n: int32(n), kind: strUTF16}, nil
+	res := makeUTF16String(u)
+	return &res, nil
 }
 
 func appendUnits(u []uint16, s *String) []uint16 {
 	if s.kind == strASCII {
-		for i := range len(s.s) {
-			u = append(u, uint16(s.s[i]))
+		str := s.asciiStr()
+		for i := range len(str) {
+			u = append(u, uint16(str[i]))
 		}
 		return u
 	}
-	return append(u, s.u...)
+	return append(u, s.utf16Slice()...)
 }
 
 // Substring returns the code units in [start, end). Bounds must be valid.
@@ -425,9 +504,10 @@ func (s *String) Substring(start, end int) *String {
 	}
 	f := s.flatten()
 	if f.kind == strASCII {
-		return &String{s: f.s[start:end], n: int32(end - start), kind: strASCII}
+		res := makeASCIIString(f.asciiStr()[start:end])
+		return &res
 	}
-	return FromUTF16(f.u[start:end])
+	return FromUTF16(f.utf16Slice()[start:end])
 }
 
 // Hash returns the cached content hash (never 0). Safe for concurrent reads.
@@ -444,11 +524,12 @@ func (s *String) Hash() uint32 {
 	}
 	h := uint32(2166136261)
 	if f.kind == strASCII {
-		for i := range len(f.s) {
-			h = (h ^ uint32(f.s[i])) * 16777619
+		str := f.asciiStr()
+		for i := range len(str) {
+			h = (h ^ uint32(str[i])) * 16777619
 		}
 	} else {
-		for _, c := range f.u {
+		for _, c := range f.utf16Slice() {
 			h = (h ^ uint32(c)) * 16777619
 		}
 	}
@@ -475,11 +556,11 @@ func (s *String) Equals(t *String) bool {
 	}
 	if s.kind == strLazy {
 		if t.kind == strLazy {
-			if s.lazyFlags&lazySrcMask == t.lazyFlags&lazySrcMask && sameGoString(s.s, t.s) {
+			if s.lazyFlags&lazySrcMask == t.lazyFlags&lazySrcMask && sameGoString(s.lazySrc(), t.lazySrc()) {
 				return true
 			}
 			if s.lazyFlags&t.lazyFlags&lazyValidUTF8 != 0 {
-				return s.s == t.s
+				return s.lazySrc() == t.lazySrc()
 			}
 		} else if t.kind == strASCII && s.lazyFlags&lazyASCII == 0 {
 			return false
@@ -492,25 +573,25 @@ func (s *String) Equals(t *String) bool {
 		return false // utf16 strings always contain a unit >= 0x80
 	}
 	if sf.kind == strASCII {
-		return sf.s == tf.s
+		return sf.asciiStr() == tf.asciiStr()
 	}
-	return slices.Equal(sf.u, tf.u)
+	return slices.Equal(sf.utf16Slice(), tf.utf16Slice())
 }
 
 // EqualsGoString compares against an ASCII/UTF-8 Go string. Invalid UTF-8 in g
 // never matches, and lone surrogates in s never match U+FFFD in g.
 func (s *String) EqualsGoString(g string) bool {
 	if s.kind == strASCII {
-		return s.s == g
+		return s.asciiStr() == g
 	}
 	if s.kind == strLazy && s.lazyFlags&lazyValidUTF8 != 0 {
-		return s.s == g
+		return s.lazySrc() == g
 	}
 	f := s.flatten()
 	if f.kind == strASCII {
-		return f.s == g
+		return f.asciiStr() == g
 	}
-	u, i := f.u, 0
+	u, i := f.utf16Slice(), 0
 	for j := 0; j < len(g); {
 		c := g[j]
 		if c < 0x80 {
@@ -548,16 +629,16 @@ func (s *String) Compare(t *String) int {
 		return 0
 	}
 	if s.kind == strLazy && t.kind == strLazy {
-		if s.lazyFlags&lazySrcMask == t.lazyFlags&lazySrcMask && sameGoString(s.s, t.s) {
+		if s.lazyFlags&lazySrcMask == t.lazyFlags&lazySrcMask && sameGoString(s.lazySrc(), t.lazySrc()) {
 			return 0
 		}
-		if s.lazyFlags&t.lazyFlags&lazyValidUTF8 != 0 && s.s == t.s {
+		if s.lazyFlags&t.lazyFlags&lazyValidUTF8 != 0 && s.lazySrc() == t.lazySrc() {
 			return 0
 		}
 	}
 	sf, tf := s.flatten(), t.flatten()
 	if sf.kind == strASCII && tf.kind == strASCII {
-		return strings.Compare(sf.s, tf.s)
+		return strings.Compare(sf.asciiStr(), tf.asciiStr())
 	}
 	n := min(int(sf.n), int(tf.n))
 	for i := range n {
@@ -591,7 +672,7 @@ func (s *String) IndexOf(sub *String, from int) int {
 	}
 	sf, subf := s.flatten(), sub.flatten()
 	if sf.kind == strASCII && subf.kind == strASCII {
-		i := strings.Index(sf.s[from:], subf.s)
+		i := strings.Index(sf.asciiStr()[from:], subf.asciiStr())
 		if i < 0 {
 			return -1
 		}
@@ -602,9 +683,9 @@ func (s *String) IndexOf(sub *String, from int) int {
 	}
 	var i int
 	if subf.kind == strASCII {
-		i = indexUnitsASCII(sf.u[from:], subf.s)
+		i = indexUnitsASCII(sf.utf16Slice()[from:], subf.asciiStr())
 	} else {
-		i = indexUnits(sf.u[from:], subf.u)
+		i = indexUnits(sf.utf16Slice()[from:], subf.utf16Slice())
 	}
 	if i < 0 {
 		return -1
@@ -632,12 +713,13 @@ func (s *String) IsWellFormed() bool {
 	if f.kind == strASCII {
 		return true
 	}
-	for i := 0; i < len(f.u); i++ {
-		c := f.u[i]
+	u := f.utf16Slice()
+	for i := 0; i < len(u); i++ {
+		c := u[i]
 		if c < 0xD800 || c >= 0xE000 {
 			continue
 		}
-		if c >= 0xDC00 || i+1 >= len(f.u) || f.u[i+1] < 0xDC00 || f.u[i+1] >= 0xE000 {
+		if c >= 0xDC00 || i+1 >= len(u) || u[i+1] < 0xDC00 || u[i+1] >= 0xE000 {
 			return false
 		}
 		i++

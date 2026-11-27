@@ -62,7 +62,7 @@ func (r *Realm) lacksToJSON(o *Object, epoch *uint32) bool {
 		if o.shape.key != hostSentinelKey || !r.protosLackToJSON(epoch) {
 			return false
 		}
-		if m, ok := o.internal.(map[string]any); ok {
+		if m, ok := o.rawInternal().(map[string]any); ok {
 			if _, has := m["toJSON"]; has {
 				return false
 			}
@@ -73,7 +73,7 @@ func (r *Realm) lacksToJSON(o *Object, epoch *uint32) bool {
 		return false
 	}
 	if o.flags&flagDict != 0 {
-		_, has := o.dict.lookup(StringKey(AtomToJSON))
+		_, has := o.dictPtr().lookup(StringKey(AtomToJSON))
 		return !has
 	}
 	_, _, has := o.shape.Lookup(StringKey(AtomToJSON))

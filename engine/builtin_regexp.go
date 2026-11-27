@@ -52,7 +52,7 @@ func (o *Object) RegExpData() *RegExpData {
 	if o.class != ClassRegExp {
 		return nil
 	}
-	d, _ := o.internal.(*RegExpData)
+	d, _ := o.rawInternal().(*RegExpData)
 	return d
 }
 
@@ -980,11 +980,10 @@ func (r *Realm) regexpExecResult(d *RegExpData, s *String, m []int) *Object {
 		arr.proto = st.execShape.proto
 		arr.class = ClassArray
 		arr.flags = flagExtensible
-		arr.elements = items
-		eo.ad = ArrayData{length: uint32(len(items)), lengthWritable: true}
-		arr.internal = &eo.ad
+		eo.ad = ArrayData{elements: items, length: uint32(len(items)), lengthWritable: true}
+		arr.aux = &eo.ad
 		eo.slots = [3]Value{IntValue(m[0]), StringValue(s), groups}
-		arr.slots = eo.slots[:]
+		arr.setSlots(eo.slots[:])
 		return arr
 	}
 	arr := r.NewArrayFromSlice(items)
@@ -1007,9 +1006,9 @@ func (r *Realm) regexpExecResult(d *RegExpData, s *String, m []int) *Object {
 	if d.c.tr.hasNames {
 		indexGroups = ObjectValue(r.regexpGroups(d.c, pairs))
 	}
-	indices.slots = []Value{indexGroups}
+	indices.setSlots([]Value{indexGroups})
 	arr.shape = st.execShape.addProperty(r, StringKey(AtomIndices), attrDefault)
-	arr.slots = []Value{IntValue(m[0]), StringValue(s), groups, ObjectValue(indices)}
+	arr.setSlots([]Value{IntValue(m[0]), StringValue(s), groups, ObjectValue(indices)})
 	return arr
 }
 
@@ -1073,10 +1072,10 @@ func (r *Realm) regexpCreate(proto *Object, pattern *String, flagsText *String, 
 	o.proto = proto
 	o.class = ClassRegExp
 	o.flags = flagExtensible
-	o.slots = ro.slot[:1]
-	o.slots[0] = IntValue(0)
+	ro.slot[0] = IntValue(0)
+	o.setSlots(ro.slot[:1])
 	ro.data = RegExpData{source: pattern, flags: flagsText, c: c, legacy: r}
-	o.internal = &ro.data
+	o.aux = &ro.data
 	return o, nil
 }
 
@@ -1178,7 +1177,7 @@ func regexpNew(r *Realm, args []Value, newTarget *Object) (Value, error) {
 		return Undefined(), err
 	}
 	if newTarget != r.RegExpCtor {
-		o.internal.(*RegExpData).legacy = nil // a subclass instance: no compile
+		o.rawInternal().(*RegExpData).legacy = nil // a subclass instance: no compile
 	}
 	return ObjectValue(o), nil
 }

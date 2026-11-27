@@ -14,12 +14,12 @@ import (
 // TestStringStructSizeInvariants pins the engine struct sizes required by the
 // allocator size classes.
 func TestStringStructSizeInvariants(t *testing.T) {
-	assert.LessOrEqual(t, unsafe.Sizeof(String{}), uintptr(80))
+	assert.Equal(t, uintptr(48), unsafe.Sizeof(String{}))
 	assert.Equal(t, uintptr(320), unsafe.Sizeof(Realm{}))
 	assert.Equal(t, uintptr(120), unsafe.Sizeof(Shape{}))
 	assert.Equal(t, uintptr(16), unsafe.Sizeof(Value{}))
-	assert.Equal(t, uintptr(240), unsafe.Sizeof(funcObject{}))
-	assert.Equal(t, uintptr(224), unsafe.Sizeof(nativeFuncObject{}))
+	assert.Equal(t, uintptr(192), unsafe.Sizeof(funcObject{}))
+	assert.Equal(t, uintptr(176), unsafe.Sizeof(nativeFuncObject{}))
 }
 
 // TestStringConcurrencyFlattenAndHash exercises concurrent Hash(), flatten(),

@@ -702,7 +702,7 @@ func (w *liveWalker) visitWeakSide(ws *weakSide) {
 }
 
 func (w *liveWalker) visitDict(d *dictProps) {
-	w.total += 96 + int64(len(d.index))*32 + int64(cap(d.entries))*int64(unsafe.Sizeof(dictEntry{})) + int64(len(d.sparse))*40
+	w.total += int64(unsafe.Sizeof(dictProps{})) + int64(len(d.index))*32 + int64(cap(d.entries))*int64(unsafe.Sizeof(dictEntry{})) + int64(len(d.sparse))*40
 	for i := range d.entries {
 		e := &d.entries[i]
 		if e.live {
@@ -723,48 +723,54 @@ func (w *liveWalker) visitObj(o *Object) {
 	if !w.tick() {
 		return
 	}
-	if o.class == ClassFunction {
-		w.total += allocFuncObject
-	} else {
-		w.total += allocObjectBase
+	switch o.class {
+	case ClassFunction:
+		w.total += int64(unsafe.Sizeof(funcObject{}))
+	case ClassArray:
+		w.total += int64(unsafe.Sizeof(arrayObject{}))
+	default:
+		w.total += int64(unsafe.Sizeof(Object{}))
+	}
+	if o.extra&extraHasExt != 0 {
+		w.total += int64(unsafe.Sizeof(objExt{}))
 	}
 	w.markShape(o.shape)
 	w.markObj(o.proto)
 
-	// Host nodes retain their underlying Go container (via o.internal on maps,
-	// or o.slots with cap == 0 on arrays before a named property is added).
+	// Host nodes retain their underlying Go container (via o.rawInternal() on maps,
+	// or o.slotPtr with slotCap == 0 on arrays before a named property is added).
 	// Measure the retained Go container without materializing o. Unmaterialized
-	// placeholders can still carry o.dict (e.g., WeakMap side tables or a
-	// prototype root shape), so visit o.dict before returning.
+	// placeholders can still carry a dictProps (e.g., WeakMap side tables or a
+	// prototype root shape), so visit it before returning.
 	if o.flags&flagHostNode != 0 {
 		if src := o.hostSrc(); src != nil {
 			w.hostStack = append(w.hostStack, src)
 		}
 		if o.flags&flagHasLazy != 0 && o.shape != nil && o.shape.key == hostSentinelKey {
-			if d := o.dict; d != nil {
+			if d := o.dictPtr(); d != nil {
 				w.visitDict(d)
 			}
 			return
 		}
 	}
 
-	if cap(o.slots) > 0 {
-		w.total += int64(cap(o.slots)) * allocValue
-		for _, v := range o.slots {
+	if o.slotCap > 0 {
+		w.total += int64(o.slotCap) * allocValue
+		for _, v := range o.slotsSlice() {
 			w.markValue(v)
 		}
 	}
-	if cap(o.elements) > 0 {
-		w.total += int64(cap(o.elements)) * allocValue
-		for _, v := range o.elements {
+	if elems := o.elementsSlice(); cap(elems) > 0 {
+		w.total += int64(cap(elems)) * allocValue
+		for _, v := range elems {
 			w.markValue(v)
 		}
 	}
-	if d := o.dict; d != nil {
+	if d := o.dictPtr(); d != nil {
 		w.visitDict(d)
 	}
 
-	switch x := o.internal.(type) {
+	switch x := o.rawInternal().(type) {
 	case nil, *ArrayData, *DateData, *Realm, *pendingCompile, *lazyKeys, *textDecoder:
 		// Co-allocated or non-retaining internal payloads.
 	case *FunctionData:
@@ -886,27 +892,23 @@ func (w *liveWalker) visitStr(s *String) {
 	}
 	switch s.kind {
 	case strASCII:
-		w.total += allocStringHdr + int64(len(s.s))
+		w.total += int64(unsafe.Sizeof(String{})) + int64(s.n)
 	case strUTF16:
-		w.total += allocStringHdr + int64(cap(s.u))*2
+		w.total += int64(unsafe.Sizeof(String{})) + int64(s.n)*2
 	case strRope:
-		w.total += allocRopeNode
-		w.markStr(s.left)
-		w.markStr(s.right)
+		w.total += int64(unsafe.Sizeof(String{}))
+		w.markStr(s.ropeLeft())
+		w.markStr(s.ropeRight())
 		if flat := s.flat.Load(); flat != nil {
 			w.markStr(flat)
 		}
 	case strLazy:
-		w.total += allocStringHdr + int64(len(s.s))
+		w.total += int64(unsafe.Sizeof(String{})) + int64(s.srcLen)
 		if flat := s.flat.Load(); flat != nil {
 			w.markStr(flat)
 		}
 	default:
-		n := int64(len(s.s)) + int64(cap(s.u))*2
-		if n == 0 && s.n > 0 {
-			n = int64(s.n)
-		}
-		w.total += allocStringHdr + n
+		w.total += int64(unsafe.Sizeof(String{})) + int64(s.n)
 	}
 }
 

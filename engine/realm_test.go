@@ -102,7 +102,7 @@ func TestBootstrapSlabsFilled(t *testing.T) {
 	assert.Equal(t, cap(b.funcs), len(b.funcs))
 	assert.Equal(t, cap(b.shapes), len(b.shapes))
 	assert.Equal(t, cap(b.trans), len(b.trans))
-	assert.Equal(t, uintptr(224), unsafe.Sizeof(nativeFuncObject{}), "bootstrapFuncs assumes the 224-byte class")
+	assert.Equal(t, uintptr(176), unsafe.Sizeof(nativeFuncObject{}), "bootstrapFuncs assumes the 176-byte class")
 	assert.Equal(t, uintptr(120), unsafe.Sizeof(Shape{}), "bootstrapShapes assumes 120-byte shapes")
 }
 
@@ -120,7 +120,7 @@ func TestRealmSizeClass(t *testing.T) {
 	// A shared realm's global has room for a few host globals without
 	// spilling into a larger size class (the size-class fill gives more).
 	sr := newShared()
-	assert.GreaterOrEqual(t, cap(sr.Global.slots)-len(sr.Global.slots), 4)
+	assert.GreaterOrEqual(t, cap(sr.Global.slotsSlice())-len(sr.Global.slotsSlice()), 4)
 	hostKeys := []PropertyKey{key(sr, "host_a"), key(sr, "host_b"), key(sr, "host_c"), key(sr, "host_d")}
 	addCodeKeys(hostKeys)
 	allocs := testing.AllocsPerRun(20, func() {
@@ -515,9 +515,9 @@ func TestNativeDataFunctions(t *testing.T) {
 	assert.Equal(t, 1, one.FunctionData().Data())
 	assert.Nil(t, one.FunctionData().Native())
 	// The payload fields fit the function objects' size classes.
-	assert.Equal(t, uintptr(240), unsafe.Sizeof(funcObject{}))
-	assert.Equal(t, uintptr(224), unsafe.Sizeof(nativeFuncObject{}))
-	assert.Equal(t, uintptr(256), unsafe.Sizeof(boundFuncObject{}))
+	assert.Equal(t, uintptr(192), unsafe.Sizeof(funcObject{}))
+	assert.Equal(t, uintptr(176), unsafe.Sizeof(nativeFuncObject{}))
+	assert.Equal(t, uintptr(208), unsafe.Sizeof(boundFuncObject{}))
 	assert.Nil(t, one.FunctionData().BoundTarget())
 	bone, err := r.NewBoundFunction(one, Undefined(), []Value{IntValue(5)})
 	require.NoError(t, err)

@@ -175,7 +175,7 @@ func (r *Realm) iterStep(it, pos *Value) (Value, bool, error) {
 	o := v.AsObject()
 	if pos.IsNumber() {
 		i := int(pos.AsNumber())
-		if i >= int(o.internal.(*ArrayData).length) {
+		if i >= int(o.arrayData().length) {
 			*it = Undefined()
 			return Undefined(), true, nil
 		}
@@ -193,7 +193,7 @@ func (r *Realm) iterStep(it, pos *Value) (Value, bool, error) {
 	next := pos.AsObject()
 	// The original next of the engine's iterators steps their payload
 	// directly: the {value, done} object it would return is unobservable.
-	switch d := o.internal.(type) {
+	switch d := o.rawInternal().(type) {
 	case *IteratorData:
 		if next == r.arrayIterNextFn && o.class == ClassArrayIterator || next == r.stringIterNextFn && o.class == ClassStringIterator {
 			e, done, err := d.Next(r)
@@ -241,7 +241,7 @@ func (r *Realm) iterStep(it, pos *Value) (Value, bool, error) {
 func (r *Realm) iterRest(it, pos *Value) (Value, error) {
 	var items []Value
 	if v := *it; v.IsObject() && pos.IsNumber() {
-		if n := int(v.AsObject().internal.(*ArrayData).length) - int(pos.AsNumber()); n > 0 {
+		if n := int(v.AsObject().arrayData().length) - int(pos.AsNumber()); n > 0 {
 			var err error
 			if items, err = r.allocValuesCap(n); err != nil {
 				return Undefined(), err
@@ -286,14 +286,14 @@ func (r *Realm) closeTarget(it, pos Value) *Object {
 			return nil
 		}
 		o := r.newArrayIterator(it.AsObject(), IterValues)
-		o.internal.(*IteratorData).Index = int(pos.AsNumber())
+		o.rawInternal().(*IteratorData).Index = int(pos.AsNumber())
 		return o
 	case it.IsString():
 		if r.lacksWellKnown(r.StringIteratorPrototype, returnKey) {
 			return nil
 		}
 		o := r.newStringIterator(it.AsString())
-		o.internal.(*IteratorData).Index = int(pos.AsNumber())
+		o.rawInternal().(*IteratorData).Index = int(pos.AsNumber())
 		return o
 	}
 	return nil
@@ -437,9 +437,9 @@ func (d *IteratorData) Next(r *Realm) (Value, bool, error) {
 	var length int
 	switch o.class {
 	case ClassArray:
-		length = int(o.internal.(*ArrayData).length)
+		length = int(o.arrayData().length)
 	case ClassTypedArray:
-		if length = o.internal.(*typedArray).length(); length < 0 {
+		if length = o.rawInternal().(*typedArray).length(); length < 0 {
 			d.finish()
 			return Undefined(), false, r.TypeError("Cannot iterate a detached or out-of-bounds TypedArray")
 		}
@@ -479,13 +479,16 @@ func (d *IteratorData) finish() {
 // arrayElementAt reads element i of o: the dense fast path reads holes as
 // undefined, everything else goes through [[Get]].
 func arrayElementAt(r *Realm, o *Object, i int) (Value, error) {
-	if i < len(o.elements) && o.class != ClassString {
-		if v := o.elements[i]; !v.IsHole() {
-			return v, nil
-		}
-		if o.dict == nil || o.dict.sparse == nil {
-			if !chainMayHave(o.proto, IndexKey(uint32(i))) {
-				return Undefined(), nil
+	if o.class != ClassString {
+		elems := o.elementsSlice()
+		if i < len(elems) {
+			if v := elems[i]; !v.IsHole() {
+				return v, nil
+			}
+			if d := o.dictPtr(); d == nil || d.sparse == nil {
+				if !chainMayHave(o.proto, IndexKey(uint32(i))) {
+					return Undefined(), nil
+				}
 			}
 		}
 	}

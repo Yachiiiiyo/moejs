@@ -91,7 +91,7 @@ func (r *Realm) newCollectionObject(proto *Object, class Class) (*Object, *colle
 	o.proto = proto
 	o.class = class
 	o.flags = flagExtensible
-	o.internal = &co.data
+	o.aux = &co.data
 	return o, &co.data
 }
 
@@ -100,7 +100,7 @@ func (r *Realm) newCollectionObject(proto *Object, class Class) (*Object, *colle
 func thisCollection(r *Realm, this Value, class Class, method string) (*collection, error) {
 	if this.IsObject() {
 		if o := this.AsObject(); o.class == class {
-			if c, ok := o.internal.(*collection); ok {
+			if c, ok := o.rawInternal().(*collection); ok {
 				return c, nil
 			}
 		}
@@ -341,7 +341,7 @@ func (r *Realm) newCollIterator(proto *Object, class Class, c *collection, kind 
 	o.class = class
 	o.flags = flagExtensible
 	it.data = collIterData{cur: c.cursor(), kind: kind}
-	o.internal = &it.data
+	o.aux = &it.data
 	return o
 }
 
@@ -357,7 +357,7 @@ func mapIterator(r *Realm, this Value, kind IterKind, method string) (Value, err
 // collIteratorNext is the shared next of the Map and Set iterators.
 func collIteratorNext(r *Realm, this Value, class Class) (Value, error) {
 	if this.IsObject() && this.AsObject().class == class {
-		if d, ok := this.AsObject().internal.(*collIterData); ok {
+		if d, ok := this.AsObject().rawInternal().(*collIterData); ok {
 			v, done := d.step(r, class == ClassSetIterator)
 			return r.createIterResult(v, done), nil
 		}

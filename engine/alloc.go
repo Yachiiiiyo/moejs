@@ -58,13 +58,13 @@ func (e *AllocLimitError) Is(target error) bool { return target == ErrAllocLimit
 // Estimated bytes of one allocation. Overestimates are acceptable;
 // underestimates are not. Tuned against TestAllocBudgetCalibration.
 const (
-	allocObjectBase int64 = 128 // ordinary object header
+	allocObjectBase int64 = 64  // ordinary object header (Object is 48B; arrayObject is 80B)
 	allocValue      int64 = 16  // one Value slot or array element
-	allocStringHdr  int64 = 32  // string header besides its bytes
+	allocStringHdr  int64 = 48  // string header besides its bytes (String is 48B)
 	allocRopeNode   int64 = 48
 	allocBufferBase int64 = 64
 	allocMapEntry   int64 = 128 // one entry plus the table's discarded rebuilds
-	allocFuncObject int64 = 256 // funcObject is the 240-byte class
+	allocFuncObject int64 = 192 // funcObject is the 192-byte class
 	allocEnvBase    int64 = 64
 	allocFrameBase  int64 = 256
 	allocBigIntBase int64 = 32

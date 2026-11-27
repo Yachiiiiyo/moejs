@@ -114,8 +114,8 @@ func TestWeakMapDoesNotRetain(t *testing.T) {
 	require.NoError(t, err)
 	wsv, err := weakSetConstruct(r, nil, nil)
 	require.NoError(t, err)
-	wm := wmv.AsObject().internal.(*weakColl)
-	ws := wsv.AsObject().internal.(*weakColl)
+	wm := wmv.AsObject().rawInternal().(*weakColl)
+	ws := wsv.AsObject().rawInternal().(*weakColl)
 
 	wk, wv, ws2 := func() (weak.Pointer[Object], weak.Pointer[Object], weak.Pointer[Symbol]) {
 		key := r.NewObject()
@@ -147,16 +147,16 @@ func TestWeakMapDeadCollection(t *testing.T) {
 		wmv, err := weakMapConstruct(r, nil, nil)
 		require.NoError(t, err)
 		val := r.NewObject()
-		wmv.AsObject().internal.(*weakColl).set(ObjectValue(key), ObjectValue(val))
+		wmv.AsObject().rawInternal().(*weakColl).set(ObjectValue(key), ObjectValue(val))
 		return weak.Make(val)
 	}()
 	require.True(t, gcUntil(func() bool {
-		return key.dict.weak.entries[0].owner.Value() == nil
+		return key.dictPtr().weak.entries[0].owner.Value() == nil
 	}), "the collection is collected")
 	wm2v, err := weakMapConstruct(r, nil, nil)
 	require.NoError(t, err)
-	wm2v.AsObject().internal.(*weakColl).set(ObjectValue(key), IntValue(1))
-	assert.Len(t, key.dict.weak.entries, 1)
+	wm2v.AsObject().rawInternal().(*weakColl).set(ObjectValue(key), IntValue(1))
+	assert.Len(t, key.dictPtr().weak.entries, 1)
 	assert.True(t, gcUntil(func() bool { return wv.Value() == nil }), "the dead collection's value is released")
 	runtime.KeepAlive(wm2v)
 }

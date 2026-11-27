@@ -48,10 +48,15 @@ func staticAtom(name string) *String {
 		return s
 	}
 	staticAtomCount++
-	s := &String{s: name, n: int32(len(name)), kind: strASCII, atom: staticAtomCount, numeric: canonicalNumericName(name)}
+	var s *String
 	if name == "" {
 		s = emptyString
 		s.atom = staticAtomCount
+	} else {
+		v := makeASCIIString(name)
+		v.atom = staticAtomCount
+		v.numeric = canonicalNumericName(name)
+		s = &v
 	}
 	s.Hash() // precomputed so concurrent readers never write
 	staticAtoms[name] = s
@@ -152,7 +157,7 @@ func (r *Realm) Intern(s *String) *String {
 	}
 	f := s.flatten()
 	if f.kind == strASCII {
-		return r.internASCII(f.s)
+		return r.internASCII(f.asciiStr())
 	}
 	return r.internUTF16(f)
 }
@@ -190,7 +195,7 @@ func (r *Realm) internASCII(key string) *String {
 	}
 	// Keyed by the atom's own content, never by key, which may be a slice
 	// of a JSON text or of a large string (builtin_json.go, Substring).
-	r.internCacheASCII[a.s] = a
+	r.internCacheASCII[a.asciiStr()] = a
 	return a
 }
 
@@ -219,9 +224,12 @@ func globalUTF16Atom(key string, s *String) *String {
 		// Fresh header and code units for the table, as in globalASCIIAtom:
 		// a substring shares its string's units (Substring). key is the
 		// caller's own copy (utf16Key).
-		u := make([]uint16, len(s.u))
-		copy(u, s.u)
-		a = globalInternUTF16.intern(key, &String{u: u, n: s.n, hash: s.Hash(), kind: strUTF16})
+		src := s.utf16Slice()
+		u := make([]uint16, len(src))
+		copy(u, src)
+		ns := makeUTF16String(u)
+		ns.hash = s.Hash()
+		a = globalInternUTF16.intern(key, &ns)
 	}
 	return a
 }
@@ -239,7 +247,7 @@ func InternKey(g string) PropertyKey {
 	}
 	if !isASCII(g) {
 		s := FromGoString(g)
-		return StringKey(globalUTF16Atom(utf16Key(s.u), s))
+		return StringKey(globalUTF16Atom(utf16Key(s.utf16Slice()), s))
 	}
 	return StringKey(globalASCIIAtom(g))
 }
@@ -269,7 +277,7 @@ func (r *Realm) cacheInterning() bool {
 }
 
 func (r *Realm) internUTF16(s *String) *String {
-	key := utf16Key(s.u)
+	key := utf16Key(s.utf16Slice())
 	if a, ok := r.internCacheUTF16[key]; ok {
 		return a
 	}

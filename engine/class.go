@@ -78,7 +78,7 @@ func (r *Realm) classOp(fd *FunctionData, base int, w uint32, pc int) (int, erro
 			regs[a] = ObjectValue(h)
 		}
 	case bytecode.SetHome:
-		regs[a].AsObject().internal.(*FunctionData).SetHomeObject(regs[b].AsObject())
+		regs[a].AsObject().funcData().SetHomeObject(regs[b].AsObject())
 	case bytecode.CreateClass:
 		f := regs[a].AsObject()
 		if c&2 != 0 {
@@ -225,7 +225,7 @@ func (r *Realm) createClass(f *Object, heritage Value, derived bool, protoAt int
 	proto := r.NewObjectWithProto(protoParent)
 	proto.addNamed(r, StringKey(AtomConstructor), propCell{value: ObjectValue(f), attrs: attrHidden})
 	f.addNamed(r, StringKey(AtomPrototype), propCell{value: ObjectValue(proto), attrs: 0})
-	f.internal.(*FunctionData).SetHomeObject(proto)
+	f.funcData().SetHomeObject(proto)
 	r.interp.stack[protoAt] = ObjectValue(proto)
 	return nil
 }
@@ -238,7 +238,7 @@ func (r *Realm) defineClassMethod(o *Object, k Value, fn *Object) error {
 	if err != nil {
 		return err
 	}
-	fd := fn.internal.(*FunctionData)
+	fd := fn.funcData()
 	fd.SetHomeObject(o)
 	if fd.name == nil || fd.name.Len() == 0 {
 		name, err := r.keyFunctionName(key, "")

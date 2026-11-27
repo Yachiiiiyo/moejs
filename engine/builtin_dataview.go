@@ -55,7 +55,7 @@ func (v *dataView) bytes() []byte {
 func thisDataView(r *Realm, this Value, method string) (*dataView, error) {
 	if this.IsObject() {
 		if o := this.AsObject(); o.class == ClassDataView {
-			if v, ok := o.internal.(*dataView); ok {
+			if v, ok := o.rawInternal().(*dataView); ok {
 				return v, nil
 			}
 		}
@@ -113,7 +113,7 @@ func dataViewConstruct(r *Realm, args []Value, newTarget *Object) (Value, error)
 	var buf *arrayBuffer
 	if bv.IsObject() {
 		if c := bv.AsObject().class; c == ClassArrayBuffer || c == ClassSharedArrayBuffer {
-			buf, _ = bv.AsObject().internal.(*arrayBuffer)
+			buf, _ = bv.AsObject().rawInternal().(*arrayBuffer)
 		}
 	}
 	if buf == nil {
@@ -162,13 +162,13 @@ func dataViewConstruct(r *Realm, args []Value, newTarget *Object) (Value, error)
 // length-tracking) of buf from offset.
 func (r *Realm) newDataViewObject(proto, buf *Object, offset, length int) *Object {
 	r.markPrototype(proto)
-	vo := &viewObject{view: dataView{buf: buf, data: buf.internal.(*arrayBuffer), offset: offset, length: length}}
+	vo := &viewObject{view: dataView{buf: buf, data: buf.rawInternal().(*arrayBuffer), offset: offset, length: length}}
 	o := &vo.obj
 	o.shape = r.rootShapeFor(proto)
 	o.proto = proto
 	o.class = ClassDataView
 	o.flags = flagExtensible
-	o.internal = &vo.view
+	o.aux = &vo.view
 	return o
 }
 

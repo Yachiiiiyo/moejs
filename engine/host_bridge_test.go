@@ -34,7 +34,7 @@ func evalScriptInRealm(t *testing.T, r *engine.Realm, src string) (engine.Value,
 }
 
 func TestHostBridgeStructSizes(t *testing.T) {
-	assert.Equal(t, uintptr(96), unsafe.Sizeof(engine.Object{}))
+	assert.Equal(t, uintptr(48), unsafe.Sizeof(engine.Object{}))
 	assert.Equal(t, uintptr(320), unsafe.Sizeof(engine.Realm{}))
 	assert.Equal(t, uintptr(120), unsafe.Sizeof(engine.Shape{}))
 	assert.Equal(t, uintptr(16), unsafe.Sizeof(engine.Value{}))

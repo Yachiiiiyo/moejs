@@ -259,7 +259,7 @@ func TestResultMaxNodesEngine(t *testing.T) {
 
 	// Sparse huge array must be rejected before allocating Go slice.
 	hugeArr := r.NewArray()
-	hugeArr.internal.(*ArrayData).length = 10_000_000
+	hugeArr.arrayData().length = 10_000_000
 	_, err := r.ToGoStrict(ObjectValue(hugeArr))
 	require.ErrorIs(t, err, ErrResultTooLarge)
 	assert.False(t, r.Interrupted())

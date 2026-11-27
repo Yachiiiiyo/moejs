@@ -233,7 +233,7 @@ func TestPromiseInternalContract(t *testing.T) {
 			p := r.newPromise()
 			require.Equal(t, ClassPromise, p.class)
 			require.Same(t, r.promise.proto, p.proto)
-			d := p.internal.(*promiseData)
+			d := p.rawInternal().(*promiseData)
 			x := &reactionLog{}
 			r.promiseReact(p, x)
 			r.promiseReact(p, x)
@@ -267,8 +267,8 @@ func TestPromiseInternalContract(t *testing.T) {
 			assert.Same(t, p, got)
 			got, err = r.promiseResolve(IntValue(5))
 			require.NoError(t, err)
-			assert.Equal(t, PromiseFulfilled, got.internal.(*promiseData).state)
-			assert.Equal(t, 5, int(got.internal.(*promiseData).result.AsNumber()))
+			assert.Equal(t, PromiseFulfilled, got.rawInternal().(*promiseData).state)
+			assert.Equal(t, 5, int(got.rawInternal().(*promiseData).result.AsNumber()))
 		})
 	}
 }
@@ -316,7 +316,7 @@ func TestPromiseRejectionTracker(t *testing.T) {
 }
 
 func TestPromiseHostAPI(t *testing.T) {
-	assert.LessOrEqual(t, unsafe.Sizeof(promiseObject{}), uintptr(128), "a promise stays in the 128-byte size class")
+	assert.LessOrEqual(t, unsafe.Sizeof(promiseObject{}), uintptr(80), "a promise stays in the 80-byte size class")
 	r := NewRealm()
 	p, resolve, reject := r.NewPromiseWithResolvers()
 	state, v, ok := p.PromiseResult()

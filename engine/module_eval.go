@@ -199,7 +199,7 @@ func (r *Realm) instantiateGraph(g *ModuleGraph) (*moduleInstance, error) {
 			mm.instances[rec.key] = m
 			fresh = append(fresh, i)
 			if rec.code.ScriptOrModule {
-				mm.setScriptOrModule(fn.internal.(*FunctionData).meta, rec.host)
+				mm.setScriptOrModule(fn.funcData().meta, rec.host)
 			}
 		case m.code != rec.code && m.code == rec.key && m.status == moduleLinked:
 			// An earlier graph instantiated the template, which this graph
@@ -209,7 +209,7 @@ func (r *Realm) instantiateGraph(g *ModuleGraph) (*moduleInstance, error) {
 			// if it had been instantiated first. No code read its
 			// functions: the earlier graph could not call them early.
 			if rec.key.ScriptOrModule {
-				delete(mm.refs, m.fn.internal.(*FunctionData).meta)
+				delete(mm.refs, m.fn.funcData().meta)
 				mm.setScriptOrModule(r.metaFor(rec.code), rec.host)
 			}
 			m.code = rec.code
@@ -300,7 +300,7 @@ func (r *Realm) namespaceOf(g *ModuleGraph, i int32) Value {
 // registers reserved above the live frames.
 func (r *Realm) runModulePrologue(m *moduleInstance) error {
 	code := m.code
-	fd := m.fn.internal.(*FunctionData)
+	fd := m.fn.funcData()
 	if code.Module.BodyPC >= 1<<genDepthShift {
 		return errors.New("engine: module prologue too large")
 	}
@@ -386,7 +386,7 @@ func (r *Realm) enterModuleFrame(fn *Object) (Value, error) {
 	if r.interruptFlag.Load() != 0 {
 		return Undefined(), r.interruptError()
 	}
-	fd := fn.internal.(*FunctionData)
+	fd := fn.funcData()
 	code := fd.code
 	if fd.icBase == icUnbound {
 		fd.icBase = r.icBaseFor(fd.meta, code.ICCount)

@@ -61,14 +61,14 @@ func (r *Realm) newProxy(target, handler *Object) *Object {
 	var o *Object
 	if target.IsCallable() {
 		p := &callableProxyObject{}
-		p.pd = proxyData{target: target, handler: handler, ctor: target.internal.(*FunctionData).IsConstructor()}
+		p.pd = proxyData{target: target, handler: handler, ctor: target.funcData().IsConstructor()}
 		p.fd = FunctionData{kind: FuncProxy, realm: r, data: &p.pd, dataFn: proxyCall}
 		o = &p.obj
-		o.internal = &p.fd
+		o.aux = &p.fd
 	} else {
 		p := &proxyObject{pd: proxyData{target: target, handler: handler}}
 		o = &p.obj
-		o.internal = &p.pd
+		o.aux = &p.pd
 	}
 	o.shape = proxyShape
 	o.class = ClassProxy
@@ -77,15 +77,15 @@ func (r *Realm) newProxy(target, handler *Object) *Object {
 
 // proxyOf returns the state of the proxy o.
 func proxyOf(o *Object) *proxyData {
-	if fd, ok := o.internal.(*FunctionData); ok {
+	if fd, ok := o.rawInternal().(*FunctionData); ok {
 		return fd.data.(*proxyData)
 	}
-	return o.internal.(*proxyData)
+	return o.rawInternal().(*proxyData)
 }
 
 // isCallableProxy reports whether the proxy o has [[Call]].
 func (o *Object) isCallableProxy() bool {
-	_, ok := o.internal.(*FunctionData)
+	_, ok := o.rawInternal().(*FunctionData)
 	return ok
 }
 
@@ -893,7 +893,7 @@ func (r *Realm) preventExtensions(o *Object) (bool, error) {
 	case ClassProxy:
 		return r.proxyPreventExtensions(o)
 	case ClassTypedArray:
-		if !o.internal.(*typedArray).fixedLength() {
+		if !o.rawInternal().(*typedArray).fixedLength() {
 			return false, nil
 		}
 	}
@@ -1003,12 +1003,13 @@ func (r *Realm) countedEnumerableOwnKeys(o *Object, work *int) ([]PropertyKey, e
 		if work == nil {
 			return keys, nil
 		}
-		n := len(o.elements)
-		if o.dict != nil {
-			n += len(o.dict.sparse)
+		n := len(o.elementsSlice())
+		d := o.dictPtr()
+		if d != nil {
+			n += len(d.sparse)
 		}
 		if o.flags&flagDict != 0 {
-			n += len(o.dict.entries)
+			n += len(d.entries)
 		} else {
 			n += int(o.shape.count)
 		}

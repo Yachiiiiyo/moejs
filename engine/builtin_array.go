@@ -150,9 +150,11 @@ func indexKey(r *Realm, i int64) PropertyKey {
 // denseElement returns o's own dense element i when that read is exact
 // (present, not a String wrapper index).
 func denseElement(o *Object, i int64) (Value, bool) {
-	if i < int64(len(o.elements)) && o.class != ClassString {
-		if v := o.elements[i]; !v.IsHole() {
-			return v, true
+	if o.class != ClassString {
+		if elems := o.elementsSlice(); i < int64(len(elems)) {
+			if v := elems[i]; !v.IsHole() {
+				return v, true
+			}
 		}
 	}
 	return Value{}, false
@@ -200,7 +202,7 @@ func setLength(r *Realm, o *Object, n int64) error {
 	// OrdinarySet rejects any write to a non-writable length, the unchanged
 	// value included (pop/shift of a frozen empty array, push() with no
 	// items), before ArraySetLength looks at the value.
-	if !o.internal.(*ArrayData).lengthWritable {
+	if !o.arrayData().lengthWritable {
 		return r.TypeError("Cannot assign to read only property 'length' of object")
 	}
 	if n > math.MaxUint32 {
@@ -230,7 +232,9 @@ func plainArray(o *Object) bool {
 		return false
 	}
 	o.materializeHost()
-	if int(o.internal.(*ArrayData).length) != len(o.elements) || (o.dict != nil && len(o.dict.sparse) != 0) {
+	ad := o.arrayData()
+	d := o.dictPtr()
+	if int(ad.length) != len(ad.elements) || (d != nil && len(d.sparse) != 0) {
 		return false
 	}
 	return indexFreeProtos(o) || materializeProtos(o) && plainArray(o)
@@ -256,7 +260,7 @@ func materializeProtos(o *Object) bool {
 // indices are not elements until it is materialized (see plainArray).
 func indexFreeProtos(o *Object) bool {
 	for p := o.proto; p != nil; p = p.proto {
-		if len(p.elements) != 0 || p.class == ClassString || p.class == ClassProxy || p.class == ClassTypedArray || (p.dict != nil && len(p.dict.sparse) != 0) || p.flags&flagHasLazy != 0 && p.shape.key == hostSentinelKey {
+		if !p.hasNoElements() || p.class == ClassString || p.class == ClassProxy || p.class == ClassTypedArray || p.flags&flagHasLazy != 0 && p.shape.key == hostSentinelKey {
 			return false
 		}
 	}
@@ -267,7 +271,7 @@ func indexFreeProtos(o *Object) bool {
 // rewritten in place: extensible, not sealed, frozen or shared, writable
 // length.
 func mutableArray(o *Object) bool {
-	return plainArray(o) && o.flags&(flagSealed|flagFrozen|flagShared|flagExtensible) == flagExtensible && o.internal.(*ArrayData).lengthWritable
+	return plainArray(o) && o.flags&(flagSealed|flagFrozen|flagShared|flagExtensible) == flagExtensible && o.arrayData().lengthWritable
 }
 
 // relativeIndex clamps ToIntegerOrInfinity(v) into [0, length], counting
@@ -380,7 +384,7 @@ func arrayFrom(r *Realm, this Value, args []Value) (Value, error) {
 		var list []Value
 		if usesList && ir.it.IsObject() && ir.pos.IsNumber() {
 			src := ir.it.AsObject()
-			capN := min(int(src.ArrayLength()), len(src.elements))
+			capN := min(int(src.ArrayLength()), len(src.elementsSlice()))
 			if list, err = r.allocValuesCap(capN); err != nil {
 				return Undefined(), err
 			}
@@ -484,7 +488,7 @@ func arrayProtoPush(r *Realm, this Value, args []Value) (Value, error) {
 	if this.IsObject() {
 		o := this.AsObject()
 		if o.class == ClassArray && o.flags&flagShared == 0 {
-			ad := o.internal.(*ArrayData)
+			ad := o.arrayData()
 			if uint64(ad.length)+uint64(len(args)) <= math.MaxUint32 && indexFreeProtos(o) && o.Push(r, args...) {
 				return Uint32Value(ad.length), nil
 			}
@@ -541,14 +545,15 @@ func arrayProtoShift(r *Realm, this Value, args []Value) (Value, error) {
 		return Undefined(), setLength(r, o, 0)
 	}
 	if mutableArray(o) {
-		first := o.elements[0]
+		ad := o.arrayData()
+		first := ad.elements[0]
 		if first.IsHole() {
 			first = Undefined()
 		}
-		copy(o.elements, o.elements[1:])
-		o.elements[n-1] = Value{}
-		o.elements = o.elements[:n-1]
-		o.internal.(*ArrayData).length = uint32(n - 1)
+		copy(ad.elements, ad.elements[1:])
+		ad.elements[n-1] = Value{}
+		ad.elements = ad.elements[:n-1]
+		ad.length = uint32(n - 1)
 		r.bumpEpoch(o)
 		return first, nil
 	}
@@ -600,14 +605,15 @@ func arrayProtoUnshift(r *Realm, this Value, args []Value) (Value, error) {
 			return Undefined(), r.TypeError("Unshifting %d elements on an array-like of length %d is disallowed, as the total surpasses 2**53-1", argc, n)
 		}
 		if mutableArray(o) && n+argc <= math.MaxUint32 {
-			ne, err := r.growElements(o.elements, int(n+argc))
+			ad := o.arrayData()
+			ne, err := r.growElements(ad.elements, int(n+argc))
 			if err != nil {
 				return Undefined(), err
 			}
 			copy(ne[argc:], ne[:n])
 			copy(ne, args)
-			o.elements = ne
-			o.internal.(*ArrayData).length = uint32(n + argc)
+			ad.elements = ne
+			ad.length = uint32(n + argc)
 			r.bumpEpoch(o)
 			return Int64Value(n + argc), nil
 		}
@@ -669,30 +675,31 @@ func arrayProtoSplice(r *Realm, this Value, args []Value) (Value, error) {
 	}
 	// The coercions above ran user code that may have resized the array;
 	// the in-place rewrite is only valid while n describes the storage.
-	if species == nil && mutableArray(o) && int64(len(o.elements)) == n && newLen <= math.MaxUint32 {
+	if species == nil && mutableArray(o) && int64(len(o.arrayData().elements)) == n && newLen <= math.MaxUint32 {
+		ad := o.arrayData()
 		if err := r.charge(int64(delCount) * allocValue); err != nil {
 			return Undefined(), err
 		}
 		removed := make([]Value, delCount)
-		copy(removed, o.elements[start:start+delCount])
+		copy(removed, ad.elements[start:start+delCount])
 		switch {
 		case insertCount == delCount:
-			copy(o.elements[start:], items)
+			copy(ad.elements[start:], items)
 		case insertCount < delCount:
-			copy(o.elements[start+insertCount:], o.elements[start+delCount:])
-			clear(o.elements[newLen:])
-			o.elements = o.elements[:newLen]
-			copy(o.elements[start:], items)
+			copy(ad.elements[start+insertCount:], ad.elements[start+delCount:])
+			clear(ad.elements[newLen:])
+			ad.elements = ad.elements[:newLen]
+			copy(ad.elements[start:], items)
 		default:
-			ne, err := r.growElements(o.elements, int(newLen))
+			ne, err := r.growElements(ad.elements, int(newLen))
 			if err != nil {
 				return Undefined(), err
 			}
 			copy(ne[start+insertCount:], ne[start+delCount:n])
 			copy(ne[start:], items)
-			o.elements = ne
+			ad.elements = ne
 		}
-		o.internal.(*ArrayData).length = uint32(newLen)
+		ad.length = uint32(newLen)
 		r.bumpEpoch(o)
 		return ObjectValue(r.NewArrayFromSlice(removed)), nil
 	}
@@ -774,7 +781,7 @@ func arrayProtoReverse(r *Realm, this Value, args []Value) (Value, error) {
 		return Undefined(), err
 	}
 	if mutableArray(o) {
-		slices.Reverse(o.elements)
+		slices.Reverse(o.arrayData().elements)
 		r.bumpEpoch(o)
 		return ObjectValue(o), nil
 	}
@@ -847,9 +854,10 @@ func arrayProtoFill(r *Realm, this Value, args []Value) (Value, error) {
 	}
 	// A start/end valueOf may have shrunk the array below final; writes past
 	// the storage take the generic path, which grows it again per spec.
-	if mutableArray(o) && final <= int64(len(o.elements)) {
+	if mutableArray(o) && final <= int64(len(o.arrayData().elements)) {
+		elems := o.arrayData().elements
 		for i := k; i < final; i++ {
-			o.elements[i] = value
+			elems[i] = value
 		}
 		return ObjectValue(o), nil
 	}
@@ -882,7 +890,7 @@ func arrayProtoSort(r *Realm, this Value, args []Value) (Value, error) {
 	if err != nil {
 		return Undefined(), err
 	}
-	items, err := r.allocValuesCap(int(min(n, int64(len(o.elements))+int64(interruptStride))))
+	items, err := r.allocValuesCap(int(min(n, int64(len(o.elementsSlice()))+int64(interruptStride))))
 	if err != nil {
 		return Undefined(), err
 	}
@@ -909,10 +917,11 @@ func arrayProtoSort(r *Realm, this Value, args []Value) (Value, error) {
 	if err := sortValues(r, items, cmp); err != nil {
 		return Undefined(), err
 	}
-	if mutableArray(o) && int64(len(o.elements)) == n {
-		copy(o.elements, items)
-		for j := len(items); j < len(o.elements); j++ {
-			o.elements[j] = Hole()
+	if mutableArray(o) && int64(len(o.arrayData().elements)) == n {
+		elems := o.arrayData().elements
+		copy(elems, items)
+		for j := len(items); j < len(elems); j++ {
+			elems[j] = Hole()
 		}
 		o.trimTrailingHoles()
 		r.bumpEpoch(o)
@@ -1116,12 +1125,12 @@ func arrayProtoSlice(r *Realm, this Value, args []Value) (Value, error) {
 	}
 	// A start/end valueOf may have shrunk the array: indices past the storage
 	// are holes now, which only the generic path reproduces.
-	if species == nil && plainArray(o) && k+count <= int64(len(o.elements)) {
+	if species == nil && plainArray(o) && k+count <= int64(len(o.arrayData().elements)) {
 		items, err := r.allocValues(int(count))
 		if err != nil {
 			return Undefined(), err
 		}
-		copy(items, o.elements[k:k+count])
+		copy(items, o.arrayData().elements[k:k+count])
 		return ObjectValue(r.NewArrayFromSlice(items)), nil
 	}
 	var a *Object
@@ -1199,7 +1208,7 @@ func arrayProtoConcat(r *Realm, this Value, args []Value) (Value, error) {
 		case !r.lacksSpreadable(e.AsObject(), clean) || IsArray(e) && !plainArray(e.AsObject()):
 			fast = false
 		case IsArray(e):
-			total += int64(len(e.AsObject().elements))
+			total += int64(len(e.AsObject().arrayData().elements))
 		default:
 			total++
 		}
@@ -1222,7 +1231,7 @@ func arrayProtoConcat(r *Realm, this Value, args []Value) (Value, error) {
 					e = args[i]
 				}
 				if IsArray(e) {
-					items = append(items, e.AsObject().elements...)
+					items = append(items, e.AsObject().arrayData().elements...)
 				} else {
 					items = append(items, e)
 				}
@@ -1253,7 +1262,7 @@ func arrayProtoConcat(r *Realm, this Value, args []Value) (Value, error) {
 				e = args[i]
 			}
 			if IsArray(e) {
-				src := e.AsObject().elements
+				src := e.AsObject().arrayData().elements
 				for len(src) > 0 {
 					n := min(len(src), concatDenseChunk)
 					items = append(items, src[:n]...)
@@ -1381,16 +1390,17 @@ func joinMarked(r *Realm, o *Object, args []Value) (Value, error) {
 // reads no accessor and converts no object, and returns the joined length
 // of those strings and numbers (24 bytes for a number).
 func primitiveElements(o *Object) (int64, bool) {
-	n := int64(o.internal.(*ArrayData).length)
+	ad := o.arrayData()
+	n := int64(ad.length)
 	if n == 0 {
 		return 0, true
 	}
 	o.materializeHost()
-	if n > int64(len(o.elements)) {
+	if n > int64(len(ad.elements)) {
 		return 0, false
 	}
 	var size int64
-	for _, v := range o.elements[:n] {
+	for _, v := range ad.elements[:n] {
 		switch {
 		case v.IsString():
 			size += int64(v.AsString().Len())
@@ -1422,7 +1432,7 @@ func join(r *Realm, o *Object, args []Value, size int64) (Value, error) {
 	var sb StringBuilder
 	if size < 0 && o.class == ClassArray {
 		size = 0
-		for _, v := range o.elements {
+		for _, v := range o.arrayData().elements {
 			switch {
 			case v.IsString():
 				size += int64(v.AsString().Len())
@@ -1845,13 +1855,14 @@ func arrayProtoMap(r *Realm, this Value, args []Value) (Value, error) {
 		return Undefined(), r.RangeError("Invalid array length")
 	default:
 		a = r.NewArrayLen(uint32(n))
-		dense = n <= int64(len(o.elements))+denseGrowLimit
-		if dense && len(a.elements) != int(n) {
-			els, gerr := r.growElements(a.elements, int(n))
+		dense = n <= int64(len(o.elementsSlice()))+denseGrowLimit
+		ad := a.arrayData()
+		if dense && len(ad.elements) != int(n) {
+			els, gerr := r.growElements(ad.elements, int(n))
 			if gerr != nil {
 				return Undefined(), gerr
 			}
-			a.elements = els
+			ad.elements = els
 		}
 	}
 	thisArg := Arg(args, 1)
@@ -1875,7 +1886,7 @@ func arrayProtoMap(r *Realm, this Value, args []Value) (Value, error) {
 			return Undefined(), err
 		}
 		if dense {
-			a.elements[k] = res
+			a.arrayData().elements[k] = res
 		} else if err := a.CreateDataPropertyOrThrow(r, indexKey(r, k), res); err != nil {
 			return Undefined(), err
 		}
@@ -2191,7 +2202,7 @@ func arrayProtoFlat(r *Realm, this Value, args []Value) (Value, error) {
 // a user-controlled length ({length: 2**53-1}, new Array(2**32-1)) never
 // turns into an allocation.
 func flatCapacity(o *Object, n int64) int {
-	return int(min(n, int64(len(o.elements))))
+	return int(min(n, int64(len(o.elementsSlice()))))
 }
 
 // arrayProtoFlatMap implements Array.prototype.flatMap(mapper, thisArg).

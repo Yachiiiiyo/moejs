@@ -154,7 +154,7 @@ func (r *Realm) run(fi int, fd *FunctionData, base int, env *Env, this Value, ca
 				if icCensus {
 					censusHit(code, bytecode.Op(w), x, ipc, g.shape)
 				}
-				regs[a] = e.Holder(g).slots[e.Slot()]
+				regs[a] = e.Holder(g).slotAt(e.Slot())
 				break
 			}
 			if icCensus {
@@ -175,7 +175,7 @@ func (r *Realm) run(fi int, fd *FunctionData, base int, env *Env, this Value, ca
 				if icCensus {
 					censusHit(code, bytecode.Op(w), x, ipc, g.shape)
 				}
-				g.slots[e.Slot()] = regs[a]
+				g.setSlotAt(e.Slot(), regs[a])
 				break
 			}
 			if icCensus {
@@ -196,7 +196,7 @@ func (r *Realm) run(fi int, fd *FunctionData, base int, env *Env, this Value, ca
 					if icCensus {
 						censusHit(code, bytecode.Op(w), x, ipc, o.shape)
 					}
-					regs[a] = e.Holder(o).slots[e.Slot()]
+					regs[a] = e.Holder(o).slotAt(e.Slot())
 					break
 				}
 				if icCensus {
@@ -219,7 +219,7 @@ func (r *Realm) run(fi int, fd *FunctionData, base int, env *Env, this Value, ca
 					if icCensus {
 						censusHit(code, bytecode.Op(w), x, ipc, sp.shape)
 					}
-					regs[a] = e.Holder(sp).slots[e.Slot()]
+					regs[a] = e.Holder(sp).slotAt(e.Slot())
 					break
 				}
 				if icCensus {
@@ -245,8 +245,8 @@ func (r *Realm) run(fi int, fd *FunctionData, base int, env *Env, this Value, ca
 			v := regs[uint8(w>>16)]
 			if v.IsObject() {
 				o := v.AsObject()
-				if o.class == ClassArray {
-					regs[a] = Uint32Value(o.internal.(*ArrayData).length)
+				if ad, ok := o.aux.(*ArrayData); ok {
+					regs[a] = Uint32Value(ad.length)
 					break
 				}
 				e := &r.ic[icBase+x>>16]
@@ -254,7 +254,7 @@ func (r *Realm) run(fi int, fd *FunctionData, base int, env *Env, this Value, ca
 					if icCensus {
 						censusHit(code, bytecode.Op(w), x, ipc, o.shape)
 					}
-					regs[a] = e.Holder(o).slots[e.Slot()]
+					regs[a] = e.Holder(o).slotAt(e.Slot())
 					break
 				}
 				if icCensus {
@@ -290,7 +290,7 @@ func (r *Realm) run(fi int, fd *FunctionData, base int, env *Env, this Value, ca
 					if icCensus {
 						censusHit(code, bytecode.Op(w), x, ipc, o.shape)
 					}
-					o.slots[e.Slot()] = v
+					o.setSlotAt(e.Slot(), v)
 					break
 				}
 				if icCensus {
@@ -305,12 +305,13 @@ func (r *Realm) run(fi int, fd *FunctionData, base int, env *Env, this Value, ca
 			o := regs[uint8(w>>16)]
 			k := regs[uint8(w>>24)]
 			if o.IsObject() && k.IsNumber() {
-				obj := o.AsObject()
-				f := k.AsNumber()
-				if i := int(f); float64(i) == f && i >= 0 && i < len(obj.elements) && obj.class != ClassString {
-					if v := obj.elements[i]; !v.IsHole() {
-						regs[a] = v
-						break
+				if ad, ok := o.AsObject().aux.(*ArrayData); ok {
+					f := k.AsNumber()
+					if i := int(f); float64(i) == f && uint(i) < uint(len(ad.elements)) {
+						if v := ad.elements[i]; !v.IsHole() {
+							regs[a] = v
+							break
+						}
 					}
 				}
 			}
@@ -326,11 +327,13 @@ func (r *Realm) run(fi int, fd *FunctionData, base int, env *Env, this Value, ca
 			v := regs[uint8(w>>24)]
 			if o.IsObject() && k.IsNumber() {
 				obj := o.AsObject()
-				f := k.AsNumber()
-				if i := int(f); float64(i) == f && i >= 0 && i < len(obj.elements) && obj.class == ClassArray && obj.flags&(flagFrozen|flagShared) == 0 {
-					if !obj.elements[i].IsHole() {
-						obj.elements[i] = v
-						break
+				if ad, ok := obj.aux.(*ArrayData); ok && obj.flags&(flagFrozen|flagShared) == 0 {
+					f := k.AsNumber()
+					if i := int(f); float64(i) == f && uint(i) < uint(len(ad.elements)) {
+						if !ad.elements[i].IsHole() {
+							ad.elements[i] = v
+							break
+						}
 					}
 				}
 			}
@@ -383,7 +386,7 @@ func (r *Realm) run(fi int, fd *FunctionData, base int, env *Env, this Value, ca
 					censusHit(code, bytecode.Op(w), x, ipc, o.shape)
 				}
 				o.shape = after
-				o.slots = append(o.slots, v)
+				o.appendSlot(v)
 				break
 			}
 			if icCensus {
@@ -403,13 +406,7 @@ func (r *Realm) run(fi int, fd *FunctionData, base int, env *Env, this Value, ca
 			err = r.defineAccessor(regs[a].AsObject(), regs[uint8(w>>16)], regs[uint8(w>>24)].AsObject(), x)
 			regs, fr = st.stack[base:top:top], &st.frames[fi]
 		case bytecode.SetProto:
-			o := regs[a].AsObject()
-			v := regs[uint8(w>>16)]
-			if v.IsObject() {
-				o.SetPrototypeOf(r, v.AsObject())
-			} else if v.IsNull() {
-				o.SetPrototypeOf(r, nil)
-			}
+			r.setLiteralProto(regs[a].AsObject(), regs[uint8(w>>16)])
 		case bytecode.CopyDataProps:
 			err = r.copyDataProps(regs[a].AsObject(), regs[uint8(w>>16)], Undefined())
 			regs, fr = st.stack[base:top:top], &st.frames[fi]
@@ -756,12 +753,13 @@ func (r *Realm) run(fi int, fd *FunctionData, base int, env *Env, this Value, ca
 			regs, fr = st.stack[base:top:top], &st.frames[fi]
 		case bytecode.IterNext:
 			if it, pos := regs[a], regs[a+1]; it.IsObject() && pos.IsNumber() { // array fast mode
-				o := it.AsObject()
-				if i := int(pos.AsNumber()); i < len(o.elements) && i < int(o.internal.(*ArrayData).length) {
-					if v := o.elements[i]; !v.IsHole() {
-						regs[a+1] = IntValue(i + 1)
-						regs[a+2] = v
-						break
+				if ad, ok := it.AsObject().aux.(*ArrayData); ok {
+					if i := int(pos.AsNumber()); i < len(ad.elements) && i < int(ad.length) {
+						if v := ad.elements[i]; !v.IsHole() {
+							regs[a+1] = IntValue(i + 1)
+							regs[a+2] = v
+							break
+						}
 					}
 				}
 			}
@@ -801,14 +799,15 @@ func (r *Realm) run(fi int, fd *FunctionData, base int, env *Env, this Value, ca
 			// changes the register allocation of every case's back-edge.
 			k := regs[uint8(insns[pc])]
 			if o := regs[uint8(w>>16)]; o.IsObject() && k.IsNumber() {
-				obj := o.AsObject()
-				f := k.AsNumber()
-				if i := int(f); float64(i) == f && i >= 0 && i < len(obj.elements) && obj.class != ClassString {
-					if v := obj.elements[i]; !v.IsHole() {
-						regs[uint8(w>>24)] = k
-						regs[a] = v
-						pc++
-						continue
+				if ad, ok := o.AsObject().aux.(*ArrayData); ok {
+					f := k.AsNumber()
+					if i := int(f); float64(i) == f && uint(i) < uint(len(ad.elements)) {
+						if v := ad.elements[i]; !v.IsHole() {
+							regs[uint8(w>>24)] = k
+							regs[a] = v
+							pc++
+							continue
+						}
 					}
 				}
 			}
@@ -886,6 +885,17 @@ func (r *Realm) run(fi int, fd *FunctionData, base int, env *Env, this Value, ca
 			}
 		}
 		pc += off
+	}
+}
+
+// setLiteralProto implements SetProto for object literals ({__proto__: v}).
+//
+//go:noinline
+func (r *Realm) setLiteralProto(o *Object, v Value) {
+	if v.IsObject() {
+		o.SetPrototypeOf(r, v.AsObject())
+	} else if v.IsNull() {
+		o.SetPrototypeOf(r, nil)
 	}
 }
 

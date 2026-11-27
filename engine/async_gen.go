@@ -47,7 +47,7 @@ func (r *Realm) newAsyncGenerator(fn *Object, fd *FunctionData, this Value) (*Ob
 	r.markPrototype(proto)
 	ag := &asyncGenerator{g: genFrame{fn: fn, fd: fd, this: this, regs: make([]Value, fd.code.NumRegs)}}
 	o := initObject(&ag.obj, ClassAsyncGenerator, r.rootShapeFor(proto))
-	o.internal = ag
+	o.aux = ag
 	return o, nil
 }
 
@@ -169,7 +169,7 @@ func (r *Realm) asyncGenEnqueue(this, v, mode Value, method string) (Value, erro
 	p := r.newPromise()
 	var ag *asyncGenerator
 	if this.IsObject() && this.AsObject().class == ClassAsyncGenerator {
-		ag = this.AsObject().internal.(*asyncGenerator)
+		ag = this.AsObject().rawInternal().(*asyncGenerator)
 	}
 	if ag == nil {
 		return r.rejectWith(p, r.TypeError("AsyncGenerator.prototype.%s called on incompatible receiver %s", method, r.DisplayString(this)))

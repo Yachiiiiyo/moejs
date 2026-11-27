@@ -1,6 +1,10 @@
 package engine
 
-import "slices"
+import (
+	"math"
+	"slices"
+	"unsafe"
+)
 
 // Class is the object's exotic/internal kind.
 type Class uint8
@@ -104,37 +108,246 @@ const (
 	flagHostNode
 )
 
-// Object extra flag bits (stored in Object.extra, using existing struct padding).
+// Object extra flag bits (stored in Object.extra).
 const (
 	// extraKeepShape marks an object (the global object) that resists switching
 	// to dictionary mode: it grows its shape up to maxKeepShapeProps properties
 	// and compacts its shape on interior property deletion (up to
 	// maxKeepShapeDeleteProps) so global inline caches stay active.
 	extraKeepShape uint8 = 1 << iota
+	// extraHasDict means aux holds *dictProps directly (internal is nil).
+	extraHasDict
+	// extraHasExt means aux holds *objExt (both internal and dict coexist).
+	extraHasExt
 )
+
+// objExt holds both an internal payload and a *dictProps when an object needs
+// both (e.g., an array or function entering dict mode, getting sparse elements,
+// becoming a prototype root, or being used as a WeakMap key). Plain objects
+// entering dict mode store *dictProps directly in Object.aux with extraHasDict
+// and allocate no objExt.
+type objExt struct {
+	internal any
+	dict     *dictProps
+}
 
 // denseGrowLimit bounds how far past the dense storage an indexed write may
 // land before the object switches that index to sparse storage.
 const denseGrowLimit = 1024
 
-// Object is a JavaScript object.
+// Object is a JavaScript object (48 bytes).
 type Object struct {
-	shape    *Shape
-	slots    []Value // named property storage indexed by Shape slot (shape mode)
-	elements []Value // dense indexed properties; Hole() marks absence
-	proto    *Object // [[Prototype]]; nil for null
-	class    Class
-	flags    uint8
-	extra    uint8
-	internal any        // *FunctionData, *ArrayData, *String, *primitiveWrapper, *lazyProps, ...
-	dict     *dictProps // dictionary-mode named properties and/or sparse elements
+	shape   *Shape  // 0..8: shape in shape mode; dictShape in dict mode; host sentinel for host placeholder
+	proto   *Object // 8..16: [[Prototype]]; nil for null
+	slotPtr *Value  // 16..24: named property slots backing array (or boxed host slice ptr for ClassArray host node when slotCap==0)
+	aux     any     // 24..40: nil | *dictProps (extraHasDict) | internal payload | *objExt (extraHasExt)
+	slotLen uint16  // 40..42
+	slotCap uint16  // 42..44
+	class   Class   // 44
+	flags   uint8   // 45
+	extra   uint8   // 46: extraKeepShape, extraHasDict, extraHasExt
 }
 
-// ArrayData is the internal payload of ClassArray objects.
+// ArrayData is the internal payload of ClassArray objects (32 bytes).
 type ArrayData struct {
+	elements       []Value // dense indexed properties; Hole() marks absence
 	length         uint32
 	lengthWritable bool
 	host           uint8 // a host array node's Go slice type (hostSliceAny, ...); 0 otherwise
+}
+
+// dictPtr returns o's *dictProps or nil.
+func (o *Object) dictPtr() *dictProps {
+	if o.extra&(extraHasDict|extraHasExt) == 0 {
+		return nil
+	}
+	if o.extra&extraHasExt != 0 {
+		return o.aux.(*objExt).dict
+	}
+	return o.aux.(*dictProps)
+}
+
+// ensureDict returns o's *dictProps, allocating one if needed.
+func (o *Object) ensureDict() *dictProps {
+	if o.extra&extraHasDict != 0 {
+		return o.aux.(*dictProps)
+	}
+	if o.extra&extraHasExt != 0 {
+		return o.aux.(*objExt).dict
+	}
+	return o.initDict()
+}
+
+//go:noinline
+func (o *Object) initDict() *dictProps {
+	d := &dictProps{}
+	if o.aux == nil {
+		o.aux = d
+		o.extra |= extraHasDict
+	} else {
+		o.aux = &objExt{internal: o.aux, dict: d}
+		o.extra |= extraHasExt
+	}
+	return d
+}
+
+// rawInternal returns o's internal payload without hiding host maps.
+func (o *Object) rawInternal() any {
+	if o.extra&(extraHasDict|extraHasExt) == 0 {
+		return o.aux
+	}
+	if o.extra&extraHasExt != 0 {
+		return o.aux.(*objExt).internal
+	}
+	return nil
+}
+
+// setRawInternal replaces o's internal payload while preserving any *dictProps.
+func (o *Object) setRawInternal(v any) {
+	if o.extra&(extraHasDict|extraHasExt) == 0 {
+		o.aux = v
+		return
+	}
+	if o.extra&extraHasExt != 0 {
+		if v == nil {
+			o.aux = o.aux.(*objExt).dict
+			o.extra = (o.extra &^ extraHasExt) | extraHasDict
+			return
+		}
+		o.aux.(*objExt).internal = v
+		return
+	}
+	if v == nil {
+		return
+	}
+	d := o.aux.(*dictProps)
+	o.aux = &objExt{internal: v, dict: d}
+	o.extra = (o.extra &^ extraHasDict) | extraHasExt
+}
+
+// arrayData returns the *ArrayData payload of a ClassArray object.
+func (o *Object) arrayData() *ArrayData {
+	if o.extra&extraHasExt == 0 {
+		return o.aux.(*ArrayData)
+	}
+	return o.arrayDataExt()
+}
+
+//go:noinline
+func (o *Object) arrayDataExt() *ArrayData {
+	return o.aux.(*objExt).internal.(*ArrayData)
+}
+
+// funcData returns the *FunctionData payload of a ClassFunction object.
+func (o *Object) funcData() *FunctionData {
+	if o.extra&extraHasExt == 0 {
+		return o.aux.(*FunctionData)
+	}
+	return o.funcDataExt()
+}
+
+//go:noinline
+func (o *Object) funcDataExt() *FunctionData {
+	return o.aux.(*objExt).internal.(*FunctionData)
+}
+
+// slotsSlice returns o's named property slots slice. Returns nil when
+// slotCap == 0 so a ClassArray host node's boxed slice pointer in slotPtr is
+// never dereferenced as *Value.
+func (o *Object) slotsSlice() []Value {
+	if o.slotCap == 0 {
+		return nil
+	}
+	return unsafe.Slice(o.slotPtr, int(o.slotCap))[:o.slotLen:o.slotCap]
+}
+
+// setSlots replaces o's named property slots storage.
+func (o *Object) setSlots(s []Value) {
+	c := cap(s)
+	if c == 0 {
+		o.slotPtr = nil
+		o.slotLen = 0
+		o.slotCap = 0
+		return
+	}
+	if c > math.MaxUint16 {
+		c = math.MaxUint16
+		if len(s) > c {
+			panic("engine: slot count exceeds uint16")
+		}
+	}
+	o.slotPtr = unsafe.SliceData(s)
+	o.slotLen = uint16(len(s))
+	o.slotCap = uint16(c)
+}
+
+// slotAt reads named slot i (shape mode only; caller guarantees i < slotLen).
+func (o *Object) slotAt(i uint32) Value {
+	return *(*Value)(unsafe.Add(unsafe.Pointer(o.slotPtr), uintptr(i)*unsafe.Sizeof(Value{})))
+}
+
+// setSlotAt writes named slot i (shape mode only; caller guarantees i < slotLen).
+func (o *Object) setSlotAt(i uint32, v Value) {
+	*(*Value)(unsafe.Add(unsafe.Pointer(o.slotPtr), uintptr(i)*unsafe.Sizeof(Value{}))) = v
+}
+
+// slotPtrAt returns a pointer to named slot i (shape mode only; caller guarantees i < slotLen).
+func (o *Object) slotPtrAt(i uint32) *Value {
+	return (*Value)(unsafe.Add(unsafe.Pointer(o.slotPtr), uintptr(i)*unsafe.Sizeof(Value{})))
+}
+
+// appendSlot appends v to o's named slots, growing the backing array if needed.
+func (o *Object) appendSlot(v Value) {
+	if n := o.slotLen; n < o.slotCap {
+		*(*Value)(unsafe.Add(unsafe.Pointer(o.slotPtr), uintptr(n)*unsafe.Sizeof(Value{}))) = v
+		o.slotLen = n + 1
+		return
+	}
+	o.appendSlotGrow(v)
+}
+
+//go:noinline
+func (o *Object) appendSlotGrow(v Value) {
+	o.setSlots(append(o.slotsSlice(), v))
+}
+
+// elementsSlice returns o's dense indexed elements slice.
+func (o *Object) elementsSlice() []Value {
+	if o.class == ClassArray {
+		return o.arrayData().elements
+	}
+	if d := o.dictPtr(); d != nil {
+		return d.elements
+	}
+	return nil
+}
+
+// setElements stores o's dense indexed elements slice.
+func (o *Object) setElements(elems []Value) {
+	if o.class == ClassArray {
+		o.arrayData().elements = elems
+		return
+	}
+	if elems == nil {
+		if d := o.dictPtr(); d != nil {
+			d.elements = nil
+		}
+		return
+	}
+	o.ensureDict().elements = elems
+}
+
+// hasNoElements reports whether o has neither dense nor sparse indexed elements.
+func (o *Object) hasNoElements() bool {
+	if o.class == ClassArray {
+		if len(o.arrayData().elements) != 0 {
+			return false
+		}
+	}
+	if d := o.dictPtr(); d != nil {
+		return len(d.elements) == 0 && len(d.sparse) == 0
+	}
+	return true
 }
 
 // primitiveWrapper is the internal payload of Number and Boolean wrappers.
@@ -179,23 +392,23 @@ func (o *Object) Internal() any {
 	if o.flags&flagHostNode != 0 && o.class == ClassObject {
 		return nil
 	}
-	return o.internal
+	return o.rawInternal()
 }
 
 // SetInternal replaces the class-specific payload (for the builtins).
 func (o *Object) SetInternal(v any) {
 	o.mustBeMutable()
-	o.internal = v
+	o.setRawInternal(v)
 }
 
 // Slot reads named slot i (shape mode only; callers hold a valid ICEntry).
-func (o *Object) Slot(i uint32) Value { return o.slots[i] }
+func (o *Object) Slot(i uint32) Value { return o.slotsSlice()[i] }
 
 // SetSlot writes named slot i. The caller must know the slot is a writable
 // data property (an IC hit on a store); shared intrinsics have none.
 func (o *Object) SetSlot(i uint32, v Value) {
 	o.mustBeMutable()
-	o.slots[i] = v
+	o.slotsSlice()[i] = v
 }
 
 // IsExtensible reports [[Extensible]].
@@ -268,7 +481,7 @@ func (o *Object) FunctionData() *FunctionData {
 	if o.class != ClassFunction {
 		return nil
 	}
-	fd, _ := o.internal.(*FunctionData)
+	fd, _ := o.rawInternal().(*FunctionData)
 	return fd
 }
 
@@ -277,11 +490,11 @@ func (o *Object) FunctionData() *FunctionData {
 func (o *Object) PrimitiveValue() (Value, bool) {
 	switch o.class {
 	case ClassString:
-		return StringValue(o.internal.(*String)), true
+		return StringValue(o.rawInternal().(*String)), true
 	case ClassNumber, ClassBoolean:
-		return o.internal.(*primitiveWrapper).value, true
+		return o.rawInternal().(*primitiveWrapper).value, true
 	case ClassBigInt:
-		return BigIntValue(o.internal.(*BigInt)), true
+		return BigIntValue(o.rawInternal().(*BigInt)), true
 	}
 	return Value{}, false
 }
@@ -293,7 +506,7 @@ func (o *Object) debugString() string {
 		}
 		return "function () { [native code] }"
 	}
-	if ta, ok := o.internal.(*typedArray); ok { // its tag, as Object.prototype.toString shows it
+	if ta, ok := o.rawInternal().(*typedArray); ok { // its tag, as Object.prototype.toString shows it
 		return "[object " + typedArrayCtorNames[ta.kind].GoString() + "]"
 	}
 	return "[object " + o.class.String() + "]"
@@ -346,7 +559,7 @@ func initObject(o *Object, class Class, shape *Shape) *Object {
 func (r *Realm) NewObject() *Object { return r.newObject(ClassObject, r.plainRoot) }
 
 // Small objects created by literals co-allocate their slot storage with the
-// object; the buckets land in the 128-, 160-, 192- and 224-byte size
+// object; the buckets land in the 80-, 112-, 144- and 176-byte size
 // classes, the same bytes a separate slot slice would cost.
 const smallObjectMax = 8
 
@@ -386,18 +599,23 @@ func (r *Realm) NewObjectCap(n int) *Object {
 	switch {
 	case n <= 2 && n > 0:
 		x := &object2{}
-		o, x.slots = &x.Object, x.buf[:0:2]
+		o = &x.Object
+		o.setSlots(x.buf[:0:2])
 	case n <= 4:
 		x := &object4{}
-		o, x.slots = &x.Object, x.buf[:0:4]
+		o = &x.Object
+		o.setSlots(x.buf[:0:4])
 	case n <= 6:
 		x := &object6{}
-		o, x.slots = &x.Object, x.buf[:0:6]
+		o = &x.Object
+		o.setSlots(x.buf[:0:6])
 	case n <= smallObjectMax:
 		x := &object8{}
-		o, x.slots = &x.Object, x.buf[:0:smallObjectMax]
+		o = &x.Object
+		o.setSlots(x.buf[:0:smallObjectMax])
 	default:
-		o = &Object{slots: make([]Value, 0, n)}
+		o = &Object{}
+		o.setSlots(make([]Value, 0, min(n, maxKeepShapeProps)))
 	}
 	return initObject(o, ClassObject, r.plainRoot)
 }
@@ -436,9 +654,9 @@ func (o *Object) lookupNamed(key PropertyKey) (*Value, uint8, bool) {
 		if !ok {
 			return nil, 0, false
 		}
-		return &o.slots[slot], attrs, true
+		return o.slotPtrAt(slot), attrs, true
 	}
-	c, ok := o.dict.lookup(key)
+	c, ok := o.dictPtr().lookup(key)
 	if !ok {
 		return nil, 0, false
 	}
@@ -453,13 +671,13 @@ func (o *Object) addNamed(r *Realm, key PropertyKey, cell propCell) {
 			limit = maxKeepShapeProps
 		}
 		if o.shape.count < limit {
-			if len(o.slots) == cap(o.slots) {
-				if r.chargeSliceGrow(cap(o.slots), len(o.slots)+1) != nil {
+			if o.slotLen == o.slotCap {
+				if r.chargeSliceGrow(int(o.slotCap), int(o.slotLen)+1) != nil {
 					return
 				}
 			}
 			o.shape = o.shape.addProperty(r, key, cell.attrs)
-			o.slots = append(o.slots, cell.value)
+			o.appendSlot(cell.value)
 			r.bumpEpoch(o)
 			return
 		}
@@ -470,7 +688,7 @@ func (o *Object) addNamed(r *Realm, key PropertyKey, cell propCell) {
 	if r.charge(allocMapEntry) != nil {
 		return
 	}
-	o.dict.add(key, cell)
+	o.dictPtr().add(key, cell)
 	r.bumpEpoch(o)
 }
 
@@ -478,14 +696,14 @@ func (o *Object) addNamed(r *Realm, key PropertyKey, cell propCell) {
 func (o *Object) replaceNamed(r *Realm, key PropertyKey, cell propCell) {
 	if o.flags&flagDict == 0 {
 		slot, attrs, _ := o.shape.Lookup(key)
-		o.slots[slot] = cell.value
+		o.setSlotAt(slot, cell.value)
 		if attrs != cell.attrs {
 			o.shape = o.shape.replaceAttrs(r, key, cell.attrs)
 			r.bumpEpoch(o)
 		}
 		return
 	}
-	c, _ := o.dict.lookup(key)
+	c, _ := o.dictPtr().lookup(key)
 	if c.attrs != cell.attrs {
 		r.bumpEpoch(o)
 	}
@@ -498,8 +716,8 @@ func (o *Object) removeNamed(r *Realm, key PropertyKey) {
 		slot, _, _ := o.shape.Lookup(key)
 		if slot == o.shape.count-1 {
 			o.shape = o.shape.parent
-			o.slots[slot] = Value{}
-			o.slots = o.slots[:slot]
+			o.setSlotAt(slot, Value{})
+			o.slotLen = uint16(slot)
 			r.bumpEpoch(o)
 			return
 		}
@@ -507,10 +725,11 @@ func (o *Object) removeNamed(r *Realm, key PropertyKey) {
 			props := o.shape.Props()
 			if next, ok := o.shape.removeSlot(r, props, slot); ok {
 				o.shape = next
-				copy(o.slots[slot:], o.slots[slot+1:])
-				last := len(o.slots) - 1
-				o.slots[last] = Value{}
-				o.slots = o.slots[:last]
+				slots := o.slotsSlice()
+				copy(slots[slot:], slots[slot+1:])
+				last := len(slots) - 1
+				slots[last] = Value{}
+				o.slotLen = uint16(last)
 				r.bumpEpoch(o)
 				return
 			}
@@ -522,7 +741,7 @@ func (o *Object) removeNamed(r *Realm, key PropertyKey) {
 			return
 		}
 	}
-	o.dict.remove(key)
+	o.dictPtr().remove(key)
 	r.bumpEpoch(o)
 }
 
@@ -538,16 +757,15 @@ func (o *Object) toDictionary(r *Realm) bool {
 	if r.charge(int64(len(props)+8)*allocMapEntry) != nil {
 		return false
 	}
-	if o.dict == nil {
-		o.dict = &dictProps{}
-	}
-	o.dict.index = make(map[PropertyKey]int32, len(props)+8)
-	o.dict.entries = make([]dictEntry, 0, len(props)+8)
+	d := o.ensureDict()
+	d.index = make(map[PropertyKey]int32, len(props)+8)
+	d.entries = make([]dictEntry, 0, len(props)+8)
+	slots := o.slotsSlice()
 	for i, p := range props {
-		o.dict.add(p.key, propCell{value: o.slots[i], attrs: p.attrs})
+		d.add(p.key, propCell{value: slots[i], attrs: p.attrs})
 	}
 	o.shape = dictShape
-	o.slots = nil
+	o.setSlots(nil)
 	o.flags |= flagDict
 	return true
 }
@@ -568,13 +786,13 @@ func (o *Object) elementAttrs() uint8 {
 
 // lookupIndex finds an own indexed property.
 func (o *Object) lookupIndex(i uint32) (propCell, bool) {
-	if int(i) < len(o.elements) {
-		if v := o.elements[i]; !v.IsHole() {
+	if elems := o.elementsSlice(); int(i) < len(elems) {
+		if v := elems[i]; !v.IsHole() {
 			return propCell{value: v, attrs: o.elementAttrs()}, true
 		}
 	}
-	if o.dict != nil && o.dict.sparse != nil {
-		c, ok := o.dict.sparse[i]
+	if d := o.dictPtr(); d != nil && d.sparse != nil {
+		c, ok := d.sparse[i]
 		if ok && o.class == ClassArguments {
 			if v, mapped := o.mappedValue(i); mapped {
 				c.value = v
@@ -589,42 +807,45 @@ func (o *Object) lookupIndex(i uint32) (propCell, bool) {
 }
 
 func (o *Object) sparseMap() map[uint32]propCell {
-	if o.dict == nil {
-		o.dict = &dictProps{}
+	d := o.ensureDict()
+	if d.sparse == nil {
+		d.sparse = make(map[uint32]propCell)
 	}
-	if o.dict.sparse == nil {
-		o.dict.sparse = make(map[uint32]propCell)
-	}
-	return o.dict.sparse
+	return d.sparse
 }
 
 // addIndex stores an absent indexed property.
 func (o *Object) addIndex(r *Realm, i uint32, cell propCell) {
+	var elems []Value
 	if o.class == ClassArray {
-		ad := o.internal.(*ArrayData)
+		ad := o.arrayData()
 		if i >= ad.length {
 			ad.length = i + 1
 		}
+		elems = ad.elements
+	} else if d := o.dictPtr(); d != nil {
+		elems = d.elements
 	}
-	n := len(o.elements)
-	if cell.attrs == o.elementAttrs() && int(i) < n+denseGrowLimit && (o.dict == nil || o.dict.sparse == nil) {
+	d := o.dictPtr()
+	n := len(elems)
+	if cell.attrs == o.elementAttrs() && int(i) < n+denseGrowLimit && (d == nil || d.sparse == nil) {
 		switch {
 		case int(i) < n:
-			o.elements[i] = cell.value
+			elems[i] = cell.value
 		case int(i) == n:
-			if len(o.elements) == cap(o.elements) {
-				if r.chargeSliceGrow(cap(o.elements), len(o.elements)+1) != nil {
+			if len(elems) == cap(elems) {
+				if r.chargeSliceGrow(cap(elems), len(elems)+1) != nil {
 					return
 				}
 			}
-			o.elements = append(o.elements, cell.value)
+			o.setElements(append(elems, cell.value))
 		default:
-			els, err := r.growElements(o.elements, int(i)+1)
+			els, err := r.growElements(elems, int(i)+1)
 			if err != nil {
 				return
 			}
-			o.elements = els
-			o.elements[i] = cell.value
+			els[i] = cell.value
+			o.setElements(els)
 		}
 		r.bumpEpoch(o)
 		return
@@ -655,34 +876,35 @@ func growWithHoles(elements []Value, n int) []Value {
 
 // replaceIndex overwrites a present indexed property.
 func (o *Object) replaceIndex(r *Realm, i uint32, cell propCell) {
-	if int(i) < len(o.elements) && !o.elements[i].IsHole() {
+	if elems := o.elementsSlice(); int(i) < len(elems) && !elems[i].IsHole() {
 		if cell.attrs == o.elementAttrs() {
-			o.elements[i] = cell.value
+			elems[i] = cell.value
 			return
 		}
-		o.elements[i] = Hole()
+		elems[i] = Hole()
 		o.sparseMap()[i] = cell
 		r.bumpEpoch(o)
 		return
 	}
-	prev := o.dict.sparse[i]
+	d := o.dictPtr()
+	prev := d.sparse[i]
 	if prev.attrs != cell.attrs {
 		r.bumpEpoch(o)
 	}
-	o.dict.sparse[i] = cell
+	d.sparse[i] = cell
 }
 
 // removeIndex deletes a present indexed property.
 func (o *Object) removeIndex(r *Realm, i uint32) {
-	if int(i) < len(o.elements) && !o.elements[i].IsHole() {
-		o.elements[i] = Hole()
-		if int(i) == len(o.elements)-1 {
+	if elems := o.elementsSlice(); int(i) < len(elems) && !elems[i].IsHole() {
+		elems[i] = Hole()
+		if int(i) == len(elems)-1 {
 			o.trimTrailingHoles()
 		}
 		r.bumpEpoch(o)
 		return
 	}
-	delete(o.dict.sparse, i)
+	delete(o.dictPtr().sparse, i)
 	if o.class == ClassArguments {
 		o.unmapArgument(i)
 	}
@@ -690,12 +912,13 @@ func (o *Object) removeIndex(r *Realm, i uint32) {
 }
 
 func (o *Object) trimTrailingHoles() {
-	n := len(o.elements)
-	for n > 0 && o.elements[n-1].IsHole() {
+	elems := o.elementsSlice()
+	n := len(elems)
+	for n > 0 && elems[n-1].IsHole() {
 		n--
 	}
-	clear(o.elements[n:])
-	o.elements = o.elements[:n]
+	clear(elems[n:])
+	o.setElements(elems[:n])
 }
 
 // --- own property access ---------------------------------------------------------
@@ -706,7 +929,7 @@ func (o *Object) getOwnCell(key PropertyKey) (propCell, bool) {
 	if key.IsIndex() {
 		switch o.class {
 		case ClassString:
-			s := o.internal.(*String)
+			s := o.rawInternal().(*String)
 			if i := key.Index(); int(i) < s.Len() {
 				return propCell{value: StringValue(s.Substring(int(i), int(i)+1)), attrs: attrEnumerable}, true
 			}
@@ -718,14 +941,14 @@ func (o *Object) getOwnCell(key PropertyKey) (propCell, bool) {
 	if key == lengthKey {
 		switch o.class {
 		case ClassArray:
-			ad := o.internal.(*ArrayData)
+			ad := o.arrayData()
 			attrs := uint8(0)
 			if ad.lengthWritable {
 				attrs = attrWritable
 			}
 			return propCell{value: Uint32Value(ad.length), attrs: attrs}, true
 		case ClassString:
-			return propCell{value: IntValue(o.internal.(*String).Len()), attrs: 0}, true
+			return propCell{value: IntValue(o.rawInternal().(*String).Len()), attrs: 0}, true
 		}
 	}
 	if o.flags&flagHasLazy != 0 && !o.resolveLazy(key) {
@@ -857,9 +1080,11 @@ func (o *Object) lookup(r *Realm, key PropertyKey, receiver Value) (Value, bool,
 
 // GetIndex is [[Get]] for an array index.
 func (o *Object) GetIndex(r *Realm, i uint32) (Value, error) {
-	if int(i) < len(o.elements) && o.class != ClassString {
-		if v := o.elements[i]; !v.IsHole() {
-			return v, nil
+	if o.class != ClassString {
+		if elems := o.elementsSlice(); int(i) < len(elems) {
+			if v := elems[i]; !v.IsHole() {
+				return v, nil
+			}
 		}
 	}
 	return o.Get(r, IndexKey(i), ObjectValue(o))
@@ -876,10 +1101,12 @@ func (o *Object) Set(r *Realm, key PropertyKey, v Value, receiver Value) (bool, 
 			return false, nil
 		}
 		if key.IsIndex() {
-			if i := key.Index(); int(i) < len(o.elements) && o.class != ClassString {
-				if !o.elements[i].IsHole() && o.flags&flagFrozen == 0 {
-					o.elements[i] = v
-					return true, nil
+			if o.class != ClassString {
+				if i, elems := key.Index(), o.elementsSlice(); int(i) < len(elems) {
+					if !elems[i].IsHole() && o.flags&flagFrozen == 0 {
+						elems[i] = v
+						return true, nil
+					}
 				}
 			}
 		} else if o.class != ClassArray || key != lengthKey {
@@ -998,13 +1225,13 @@ func (o *Object) DefineOwnProperty(r *Realm, key PropertyKey, desc PropertyDescr
 				return o.arraySetLength(r, desc)
 			}
 			if key.IsIndex() {
-				ad := o.internal.(*ArrayData)
+				ad := o.arrayData()
 				if key.Index() >= ad.length && !ad.lengthWritable {
 					return false, nil
 				}
 			}
 		case ClassString:
-			if key == lengthKey || (key.IsIndex() && int(key.Index()) < o.internal.(*String).Len()) {
+			if key == lengthKey || (key.IsIndex() && int(key.Index()) < o.rawInternal().(*String).Len()) {
 				cur, _ := o.GetOwnProperty(key)
 				return ValidateAndApplyPropertyDescriptor(r, nil, key, o.IsExtensible(), desc, &cur), nil
 			}
@@ -1013,7 +1240,7 @@ func (o *Object) DefineOwnProperty(r *Realm, key PropertyKey, desc PropertyDescr
 				return r.typedArrayDefine(o, key, desc)
 			}
 		case ClassArguments:
-			if key.IsIndex() && o.internal != nil {
+			if key.IsIndex() && o.rawInternal() != nil {
 				return r.argumentsDefine(o, key, desc), nil
 			}
 		}
@@ -1063,7 +1290,7 @@ func (o *Object) Delete(r *Realm, key PropertyKey) bool {
 		o.resolveLazyWrite(key)
 	}
 	if o.class == ClassTypedArray && typedArrayKey(key) {
-		_, valid := o.internal.(*typedArray).index(key)
+		_, valid := o.rawInternal().(*typedArray).index(key)
 		return !valid
 	}
 	c, ok := o.getOwnCell(key)
@@ -1134,7 +1361,8 @@ func (o *Object) OwnEnumerableStringKeys() []PropertyKey {
 		o.resolveAllLazy()
 	}
 	keys := make([]PropertyKey, 0, o.keyCountHint())
-	if o.flags&(flagSealed|flagFrozen) != 0 || (o.dict != nil && o.dict.sparse != nil) {
+	d := o.dictPtr()
+	if o.flags&(flagSealed|flagFrozen) != 0 || (d != nil && d.sparse != nil) {
 		all := o.appendIndexKeys(nil)
 		for _, k := range all {
 			if c, ok := o.getOwnCell(k); ok && c.attrs&attrEnumerable != 0 {
@@ -1152,8 +1380,8 @@ func (o *Object) OwnEnumerableStringKeys() []PropertyKey {
 		}
 		return keys
 	}
-	for i := range o.dict.entries {
-		e := &o.dict.entries[i]
+	for i := range d.entries {
+		e := &d.entries[i]
 		if e.live && e.cell.attrs&attrEnumerable != 0 && e.key.IsString() {
 			keys = append(keys, e.key)
 		}
@@ -1162,14 +1390,15 @@ func (o *Object) OwnEnumerableStringKeys() []PropertyKey {
 }
 
 func (o *Object) keyCountHint() int {
-	n := len(o.elements)
+	n := len(o.elementsSlice())
+	d := o.dictPtr()
 	if o.flags&flagDict == 0 {
 		n += int(o.shape.count)
 	} else {
-		n += o.dict.namedCount()
+		n += d.namedCount()
 	}
-	if o.dict != nil {
-		n += len(o.dict.sparse)
+	if d != nil {
+		n += len(d.sparse)
 	}
 	return n + 1
 }
@@ -1178,7 +1407,7 @@ func (o *Object) appendIndexKeys(keys []PropertyKey) []PropertyKey {
 	if o.class == ClassTypedArray {
 		// A typed array's indices are its elements alone (Realm.ownPropertyKeys
 		// bounds how many).
-		n := max(o.internal.(*typedArray).length(), 0)
+		n := max(o.rawInternal().(*typedArray).length(), 0)
 		keys = slices.Grow(keys, n)
 		for i := range n {
 			keys = append(keys, IndexKey(uint32(i)))
@@ -1186,17 +1415,17 @@ func (o *Object) appendIndexKeys(keys []PropertyKey) []PropertyKey {
 		return keys
 	}
 	if o.class == ClassString {
-		n := o.internal.(*String).Len()
+		n := o.rawInternal().(*String).Len()
 		for i := range n {
 			keys = append(keys, IndexKey(uint32(i)))
 		}
 	}
 	var sparse []uint32
-	if o.dict != nil {
-		sparse = o.dict.sparseKeys()
+	if d := o.dictPtr(); d != nil {
+		sparse = d.sparseKeys()
 	}
 	si := 0
-	for i, v := range o.elements {
+	for i, v := range o.elementsSlice() {
 		if v.IsHole() {
 			continue
 		}
@@ -1223,8 +1452,9 @@ func (o *Object) appendNamedKeys(keys []PropertyKey, strings bool) []PropertyKey
 		}
 		return keys
 	}
-	for i := range o.dict.entries {
-		e := &o.dict.entries[i]
+	d := o.dictPtr()
+	for i := range d.entries {
+		e := &d.entries[i]
 		if e.live && e.key.IsString() == strings && !e.key.IsPrivate() {
 			keys = append(keys, e.key)
 		}
@@ -1307,27 +1537,28 @@ func (o *Object) Freeze(r *Realm) {
 		return a &^ (attrWritable | attrConfigurable)
 	})
 	if o.class == ClassArray {
-		o.internal.(*ArrayData).lengthWritable = false
+		o.arrayData().lengthWritable = false
 	}
 }
 
 func (o *Object) rewriteAttrs(r *Realm, fn func(uint8) uint8) {
+	d := o.dictPtr()
 	if o.flags&flagDict == 0 {
 		if o.shape.count != 0 {
 			o.shape = o.shape.mapAttrs(r, fn)
 		}
 	} else {
-		for i := range o.dict.entries {
-			e := &o.dict.entries[i]
+		for i := range d.entries {
+			e := &d.entries[i]
 			if e.live {
 				e.cell.attrs = fn(e.cell.attrs)
 			}
 		}
 	}
-	if o.dict != nil {
-		for k, c := range o.dict.sparse {
+	if d != nil {
+		for k, c := range d.sparse {
 			c.attrs = fn(c.attrs)
-			o.dict.sparse[k] = c
+			d.sparse[k] = c
 		}
 	}
 	r.bumpEpoch(o)
@@ -1335,7 +1566,7 @@ func (o *Object) rewriteAttrs(r *Realm, fn func(uint8) uint8) {
 
 // IsFrozen implements TestIntegrityLevel(frozen).
 func (o *Object) IsFrozen() bool {
-	if o.IsExtensible() || o.class == ClassTypedArray && o.internal.(*typedArray).length() > 0 {
+	if o.IsExtensible() || o.class == ClassTypedArray && o.rawInternal().(*typedArray).length() > 0 {
 		return false // a typed array's elements are writable and configurable
 	}
 	if o.flags&flagFrozen != 0 {
@@ -1355,7 +1586,7 @@ func (o *Object) IsFrozen() bool {
 
 // IsSealed implements TestIntegrityLevel(sealed).
 func (o *Object) IsSealed() bool {
-	if o.IsExtensible() || o.class == ClassTypedArray && o.internal.(*typedArray).length() > 0 {
+	if o.IsExtensible() || o.class == ClassTypedArray && o.rawInternal().(*typedArray).length() > 0 {
 		return false
 	}
 	if o.flags&flagSealed != 0 {
@@ -1376,16 +1607,16 @@ func (o *Object) IsSealed() bool {
 // The property is installed non-enumerable, writable and configurable.
 func (o *Object) DefineLazyProperty(r *Realm, key PropertyKey, init func(*Realm) Value) {
 	o.mustBeMutable()
-	switch o.internal.(type) {
+	switch o.rawInternal().(type) {
 	case *Realm, *lazyKeys, *pendingCompile:
 		o.resolveAllLazy()
 	default:
 		o.materializeHost()
 	}
-	lp, _ := o.internal.(*lazyProps)
+	lp, _ := o.rawInternal().(*lazyProps)
 	if lp == nil {
 		lp = &lazyProps{r: r, pending: make(map[PropertyKey]func(*Realm) Value, 8)}
-		o.internal = lp
+		o.setRawInternal(lp)
 	}
 	lp.pending[key] = init
 	lp.order = append(lp.order, key)
@@ -1395,7 +1626,7 @@ func (o *Object) DefineLazyProperty(r *Realm, key PropertyKey, init func(*Realm)
 // lazyPending reports whether a lookup of key on o, which has flagHasLazy,
 // would define properties first.
 func (o *Object) lazyPending(key PropertyKey) bool {
-	switch lp := o.internal.(type) {
+	switch lp := o.rawInternal().(type) {
 	case *lazyProps:
 		return lp.install != nil || lp.pending[key] != nil
 	case *lazyKeys:
@@ -1416,7 +1647,7 @@ func (o *Object) lazyPending(key PropertyKey) bool {
 // that most programs never touch.
 func (o *Object) deferInstall(r *Realm, install func(*Realm, *Object)) {
 	o.mustBeMutable()
-	o.internal = &lazyProps{r: r, install: install}
+	o.setRawInternal(&lazyProps{r: r, install: install})
 	o.flags |= flagHasLazy
 	if o.flags&flagDict == 0 && !o.shape.shared {
 		o.shape.noFill = noFillAll
@@ -1432,7 +1663,7 @@ func (o *Object) runInstall(lp *lazyProps) {
 		lp.r.allocMax = 0
 		defer func() { lp.r.allocMax = savedMax }()
 	}
-	o.internal = nil
+	o.setRawInternal(nil)
 	o.flags &^= flagHasLazy
 	lp.install(lp.r, o)
 }
@@ -1446,9 +1677,10 @@ func (o *Object) runInstall(lp *lazyProps) {
 // when the lookup must not reach o's storage because key is certainly absent
 // (an unmaterialized placeholder has none).
 func (o *Object) resolveLazy(key PropertyKey) bool {
-	lp, ok := o.internal.(*lazyProps)
+	raw := o.rawInternal()
+	lp, ok := raw.(*lazyProps)
 	if !ok {
-		switch in := o.internal.(type) {
+		switch in := raw.(type) {
 		case *lazyKeys:
 			in.resolve(o, key)
 			return true
@@ -1489,7 +1721,7 @@ func (o *Object) resolveLazy(key PropertyKey) bool {
 // %RegExp% with its statics pending defines all its properties first. It
 // reports false like resolveLazy.
 func (o *Object) resolveLazyWrite(key PropertyKey) bool {
-	switch o.internal.(type) {
+	switch o.rawInternal().(type) {
 	case *lazyKeys, *pendingCompile, *FunctionData:
 		o.resolveAllLazy()
 		return true
@@ -1498,9 +1730,10 @@ func (o *Object) resolveLazyWrite(key PropertyKey) bool {
 }
 
 func (o *Object) resolveAllLazy() {
-	lp, ok := o.internal.(*lazyProps)
+	raw := o.rawInternal()
+	lp, ok := raw.(*lazyProps)
 	if !ok {
-		switch in := o.internal.(type) {
+		switch in := raw.(type) {
 		case *lazyKeys:
 			in.resolveAll(o)
 		case *Realm:

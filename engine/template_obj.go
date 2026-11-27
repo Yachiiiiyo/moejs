@@ -164,7 +164,7 @@ func (r *Realm) NewObjectFrom(t *ObjectTemplate, values ...Value) (*Object, erro
 	o.proto = shape.proto
 	o.class = ClassObject
 	o.flags = flagExtensible
-	o.slots = slots
+	o.setSlots(slots)
 	m := min(len(values), n)
 	copy(slots[:m], values[:m])
 	if m < n {

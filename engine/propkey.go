@@ -108,7 +108,7 @@ func (r *Realm) KeyFromString(s *String) PropertyKey {
 	if s.atom == 0 {
 		f := s.flatten()
 		if f.kind == strASCII {
-			if i, ok := parseArrayIndex(f.s); ok {
+			if i, ok := parseArrayIndex(f.asciiStr()); ok {
 				return IndexKey(i)
 			}
 		}
@@ -117,9 +117,12 @@ func (r *Realm) KeyFromString(s *String) PropertyKey {
 	// indexString interns the small index strings (so for-in and
 	// Object.keys hand out atoms like "0"), and the intern table is global,
 	// so an atom may still spell a canonical index.
-	if s.kind == strASCII && s.s != "" && s.s[0] <= '9' {
-		if i, ok := parseArrayIndex(s.s); ok {
-			return IndexKey(i)
+	if s.kind == strASCII && s.n > 0 {
+		str := s.asciiStr()
+		if str[0] <= '9' {
+			if i, ok := parseArrayIndex(str); ok {
+				return IndexKey(i)
+			}
 		}
 	}
 	return PropertyKey{StringValue(s)}

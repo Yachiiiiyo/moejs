@@ -834,8 +834,10 @@ func (r *Realm) rootShapeFor(proto *Object) *Shape {
 // shared template and the late groups collect (buildSharedTemplate,
 // addSharedRoots).
 func (r *Realm) localRoot(proto *Object) *Shape {
-	if proto != nil && proto.dict != nil && proto.dict.root != nil {
-		return proto.dict.root
+	if proto != nil {
+		if d := proto.dictPtr(); d != nil && d.root != nil {
+			return d.root
+		}
 	}
 	return r.newLocalRoot(proto)
 }
@@ -854,10 +856,7 @@ func (r *Realm) newLocalRoot(proto *Object) *Shape {
 		r.rootShapes[proto] = s
 		return s
 	}
-	if proto.dict == nil {
-		proto.dict = &dictProps{}
-	}
-	proto.dict.root = s
+	proto.ensureDict().root = s
 	return s
 }
 

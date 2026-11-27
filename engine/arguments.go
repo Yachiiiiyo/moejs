@@ -11,11 +11,12 @@ import "github.com/Yachiiiiyo/moejs/bytecode"
 // parameters' Env slots.
 
 // argumentsObject co-allocates an arguments object with its three named
-// slots (length, @@iterator, callee) and up to four elements.
+// slots (length, @@iterator, callee), up to four elements, and its dictProps.
 type argumentsObject struct {
 	Object
 	slots [3]Value
 	elems [4]Value
+	dict  dictProps
 }
 
 // argumentsShape returns the realm's shape of a fresh arguments object:
@@ -37,10 +38,10 @@ func (r *Realm) argumentsShape() *Shape {
 func (r *Realm) newArguments(args []Value) *Object {
 	x := &argumentsObject{}
 	o := initObject(&x.Object, ClassArguments, r.argumentsShape())
-	o.slots = x.slots[:]
-	o.slots[0] = IntValue(len(args))
-	o.slots[1] = ObjectValue(r.arrayValuesFn)
-	o.slots[2] = accessorValue(r.restrictedAccessor)
+	x.slots[0] = IntValue(len(args))
+	x.slots[1] = ObjectValue(r.arrayValuesFn)
+	x.slots[2] = accessorValue(r.restrictedAccessor)
+	o.setSlots(x.slots[:])
 	if n := len(args); n > 0 {
 		elems := x.elems[:0:len(x.elems)]
 		if n > len(x.elems) {
@@ -51,7 +52,9 @@ func (r *Realm) newArguments(args []Value) *Object {
 		} else {
 			r.chargeNote(allocObjectBase + int64(n)*allocValue)
 		}
-		o.elements = append(elems, args...)
+		x.dict.elements = append(elems, args...)
+		o.aux = &x.dict
+		o.extra |= extraHasDict
 	}
 	return o
 }
@@ -97,8 +100,9 @@ func (r *Realm) mappedArgumentsShape() *Shape {
 // spec maps.
 func (r *Realm) mapArguments(o *Object, code *bytecode.Function, env *Env, callee *Object) {
 	o.shape = r.mappedArgumentsShape()
-	o.slots[2] = ObjectValue(callee)
-	n := min(int(code.NumParams), len(o.elements))
+	o.setSlotAt(2, ObjectValue(callee))
+	elems := o.elementsSlice()
+	n := min(int(code.NumParams), len(elems))
 	if n == 0 {
 		return
 	}
@@ -114,18 +118,18 @@ func (r *Realm) mapArguments(o *Object, code *bytecode.Function, env *Env, calle
 	sparse := o.sparseMap()
 	for i, s := range m.slots {
 		if s >= 0 {
-			sparse[uint32(i)] = propCell{value: o.elements[i], attrs: attrDefault}
-			o.elements[i] = Hole()
+			sparse[uint32(i)] = propCell{value: elems[i], attrs: attrDefault}
+			elems[i] = Hole()
 		}
 	}
 	o.trimTrailingHoles()
-	o.internal = m
+	o.setRawInternal(m)
 }
 
 // mappedValue returns the value of the aliased index i of the mapped
 // arguments object o, or false when i is not aliased.
 func (o *Object) mappedValue(i uint32) (Value, bool) {
-	m, ok := o.internal.(*argumentsMap)
+	m, ok := o.rawInternal().(*argumentsMap)
 	if !ok || int(i) >= len(m.slots) || m.slots[i] < 0 {
 		return Value{}, false
 	}
@@ -135,7 +139,7 @@ func (o *Object) mappedValue(i uint32) (Value, bool) {
 // unmapArgument removes index i from the parameter map of the arguments
 // object o.
 func (o *Object) unmapArgument(i uint32) {
-	if m, ok := o.internal.(*argumentsMap); ok && int(i) < len(m.slots) {
+	if m, ok := o.rawInternal().(*argumentsMap); ok && int(i) < len(m.slots) {
 		m.slots[i] = -1
 	}
 }
@@ -163,7 +167,7 @@ func (r *Realm) argumentsDefine(o *Object, key PropertyKey, desc PropertyDescrip
 		return true
 	}
 	if desc.HasValue() {
-		m := o.internal.(*argumentsMap)
+		m := o.rawInternal().(*argumentsMap)
 		m.env.slots[m.slots[i]] = desc.Value
 	}
 	if desc.HasWritable() && !desc.Writable() {
@@ -176,15 +180,16 @@ func (r *Realm) argumentsDefine(o *Object, key PropertyKey, desc PropertyDescrip
 // whose [[DefineOwnProperty]] calls with writable false unmap every index
 // after copying its value into the property.
 func (o *Object) freezeArguments() {
-	m, ok := o.internal.(*argumentsMap)
+	m, ok := o.rawInternal().(*argumentsMap)
 	if !ok {
 		return
 	}
+	sparse := o.dictPtr().sparse
 	for i, s := range m.slots {
 		if s >= 0 {
-			c := o.dict.sparse[uint32(i)]
+			c := sparse[uint32(i)]
 			c.value = m.env.slots[s]
-			o.dict.sparse[uint32(i)] = c
+			sparse[uint32(i)] = c
 			m.slots[i] = -1
 		}
 	}

@@ -232,7 +232,7 @@ func (r *Realm) EvaluateModuleAsync(code *bytecode.Function) (*ModuleEnv, *Objec
 	}
 	fn, env := r.instantiateTopLevel(code)
 	res, err := r.CallObject(fn, Undefined(), nil)
-	if err != nil && fn.internal.(*FunctionData).icBase == icUnbound {
+	if err != nil && fn.funcData().icBase == icUnbound {
 		// The inline caches are still unbound: enterFrame did not run the
 		// body.
 		return nil, nil, err
@@ -300,7 +300,7 @@ func (r *Realm) newClosure(code *bytecode.Function, meta *funcMeta, env *Env, th
 		fd.thisValue = this
 	case bytecode.KindNormal:
 		o.shape = o.shape.addProperty(r, StringKey(AtomPrototype), attrWritable|attrLazy)
-		o.slots = append(o.slots, Hole())
+		o.appendSlot(Hole())
 	}
 	return o, fd
 }
@@ -311,7 +311,7 @@ func (r *Realm) newClosure(code *bytecode.Function, meta *funcMeta, env *Env, th
 // requires. Native functions never carry the marker (constructors get their
 // prototype eagerly), so fd.realm is the creating realm.
 func (o *Object) materializePrototype(slot *Value) {
-	r := o.internal.(*FunctionData).realm
+	r := o.funcData().realm
 	po := &protoObject{}
 	p := &po.obj
 	p.shape = r.plainRoot.addProperty(r, StringKey(AtomConstructor), attrHidden)
@@ -319,7 +319,7 @@ func (o *Object) materializePrototype(slot *Value) {
 	p.class = ClassObject
 	p.flags = flagExtensible
 	po.slots[0] = ObjectValue(o)
-	p.slots = po.slots[:1:1]
+	p.setSlots(po.slots[:1:1])
 	*slot = ObjectValue(p)
 }
 
@@ -474,12 +474,13 @@ func (r *Realm) envSized(parent *Env, n int) *Env {
 //
 //go:noinline
 func (r *Realm) pushArrayHole(arr *Object) error {
-	els, err := r.growElements(arr.elements, len(arr.elements)+1)
+	ad := arr.arrayData()
+	els, err := r.growElements(ad.elements, len(ad.elements)+1)
 	if err != nil {
 		return err
 	}
-	arr.elements = els
-	arr.internal.(*ArrayData).length = uint32(len(arr.elements))
+	ad.elements = els
+	ad.length = uint32(len(els))
 	return nil
 }
 

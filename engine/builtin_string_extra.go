@@ -27,7 +27,7 @@ func bootstrapOwnValue(o *Object, key PropertyKey) Value {
 	if o.flags&flagDict == 0 {
 		for n := o.shape; n.count != 0; n = n.parent {
 			if n.key == key {
-				return o.slots[n.slot]
+				return o.slotAt(n.slot)
 			}
 		}
 	}

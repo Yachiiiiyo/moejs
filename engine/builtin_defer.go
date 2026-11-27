@@ -141,7 +141,7 @@ func installLateGlobals(r *Realm) {
 		}
 	}
 	r.Global.flags |= flagHasLazy
-	r.Global.internal = r
+	r.Global.setRawInternal(r)
 }
 
 // ensureLate defines the late binding key if this realm has yet to, which
@@ -174,7 +174,7 @@ func (r *Realm) coldGlobalCells() (*Shape, [len(coldGlobalKeys)]propCell) {
 		if s.key != coldGlobalKeys[i] {
 			panic("engine: coldGlobalKeys must be the last global bindings, in order")
 		}
-		cells[i] = propCell{value: r.Global.slots[s.slot], attrs: s.attrs}
+		cells[i] = propCell{value: r.Global.slotAt(s.slot), attrs: s.attrs}
 		s = s.parent
 	}
 	s.prepareShared()
@@ -244,7 +244,7 @@ func (r *Realm) defineColdGlobal(i int) {
 	}
 	if r.coldGlobals == 0 {
 		g.flags &^= flagHasLazy
-		g.internal = nil
+		g.setRawInternal(nil)
 	}
 	if r.sharedIntrinsics {
 		g.addNamed(r, coldGlobalKeys[i], cell)
@@ -384,7 +384,7 @@ func (r *Realm) installKeys(o *Object, t *keyTable) {
 			}
 			o.shape = r.boot.nsRoot
 		}
-		o.internal = &lazyKeys{r: r, t: t, pending: 1<<len(t.defs) - 1}
+		o.setRawInternal(&lazyKeys{r: r, t: t, pending: 1<<len(t.defs) - 1})
 		o.flags |= flagHasLazy
 		return
 	}
@@ -431,7 +431,7 @@ func (lk *lazyKeys) resolve(o *Object, key PropertyKey) {
 			if lk.pending&(1<<i) != 0 {
 				lk.pending &^= 1 << i
 				if lk.pending == 0 {
-					o.internal = nil
+					o.setRawInternal(nil)
 					o.flags &^= flagHasLazy
 				}
 				o.addNamed(lk.r, key, lk.t.defs[i].cell(lk.r))
@@ -462,11 +462,11 @@ func (lk *lazyKeys) resolveAll(o *Object) {
 		for o.shape.count != 0 {
 			o.shape = o.shape.parent
 		}
-		clear(o.slots)
-		o.slots = o.slots[:0]
+		clear(o.slotsSlice())
+		o.slotLen = 0
 		r.bumpEpoch(o)
 	}
-	o.internal = nil
+	o.setRawInternal(nil)
 	o.flags &^= flagHasLazy
 	o.ReserveSlots(r, len(defs))
 	for i := range defs {

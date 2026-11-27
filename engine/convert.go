@@ -196,20 +196,20 @@ func (r *Realm) ToObject(v Value) (*Object, error) {
 		return r.NewStringObject(v.AsString()), nil
 	case TypeNumber:
 		o := r.newObject(ClassNumber, r.rootShapeFor(r.NumberPrototype))
-		o.internal = &primitiveWrapper{value: v}
+		o.aux = &primitiveWrapper{value: v}
 		return o, nil
 	case TypeBoolean:
 		o := r.newObject(ClassBoolean, r.rootShapeFor(r.BooleanPrototype))
-		o.internal = &primitiveWrapper{value: v}
+		o.aux = &primitiveWrapper{value: v}
 		return o, nil
 	case TypeSymbol:
 		o := r.newObject(ClassSymbol, r.rootShapeFor(r.SymbolPrototype))
-		o.internal = v.AsSymbol()
+		o.aux = v.AsSymbol()
 		return o, nil
 	case TypeBigInt:
 		r.lateAt(lateBigInt)
 		o := r.newObject(ClassBigInt, r.rootShapeFor(r.BigIntPrototype))
-		o.internal = v.AsBigInt()
+		o.aux = v.AsBigInt()
 		return o, nil
 	}
 	return nil, r.TypeError("Cannot convert undefined or null to object")
@@ -218,7 +218,7 @@ func (r *Realm) ToObject(v Value) (*Object, error) {
 // NewStringObject creates a String exotic wrapper.
 func (r *Realm) NewStringObject(s *String) *Object {
 	o := r.newObject(ClassString, r.rootShapeFor(r.StringPrototype))
-	o.internal = s
+	o.aux = s
 	return o
 }
 
@@ -413,7 +413,7 @@ func (r *Realm) protoForPrimitive(v Value) (*Object, error) {
 // LengthOfArrayLike implements LengthOfArrayLike.
 func (r *Realm) LengthOfArrayLike(o *Object) (int64, error) {
 	if o.class == ClassArray {
-		return int64(o.internal.(*ArrayData).length), nil
+		return int64(o.arrayData().length), nil
 	}
 	v, err := o.GetProp(r, lengthKey)
 	if err != nil {

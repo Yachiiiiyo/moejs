@@ -38,7 +38,7 @@ func (o *Object) dateData() *DateData {
 	if o.class != ClassDate {
 		return nil
 	}
-	d, _ := o.internal.(*DateData)
+	d, _ := o.rawInternal().(*DateData)
 	return d
 }
 
@@ -52,7 +52,7 @@ func (r *Realm) newDateObject(proto *Object, tv float64) *Object {
 	o.class = ClassDate
 	o.flags = flagExtensible
 	do.data.tv = tv
-	o.internal = &do.data
+	o.aux = &do.data
 	return o
 }
 

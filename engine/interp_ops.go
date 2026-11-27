@@ -73,7 +73,7 @@ func (r *Realm) fillGetIC(e *ICEntry, o *Object, key PropertyKey) {
 // replaces the slot value without changing any shape.
 func (r *Realm) accessorIC(e *ICEntry, o *Object) *Accessor {
 	if o.shape == e.Shape && r.protoEpoch|1 == e.Epoch {
-		return e.Holder(o).slots[e.Slot()].asAccessor()
+		return e.Holder(o).slotAt(e.Slot()).asAccessor()
 	}
 	return nil
 }
@@ -177,7 +177,7 @@ func (r *Realm) fillSetIC(e *ICEntry, o *Object, key PropertyKey) {
 		// The assignment went to a setter: cache it like a get would.
 		var t ICEntry
 		r.fillGetIC(&t, o, key)
-		if t.Epoch&1 != 0 && t.Holder(o).slots[t.Slot()].asAccessor().Set != nil {
+		if t.Epoch&1 != 0 && t.Holder(o).slotAt(t.Slot()).asAccessor().Set != nil {
 			*e = t
 		}
 		return
@@ -515,7 +515,7 @@ func (r *Realm) callValue(fn Value, this Value, args []Value) (Value, error) {
 		return Undefined(), r.calleeError(fn, "is not a function")
 	}
 	o := fn.AsObject()
-	fd := o.internal.(*FunctionData)
+	fd := o.funcData()
 	if r.callDepth >= r.callDepthLimit() {
 		return Undefined(), r.RangeError("Maximum call stack size exceeded")
 	}
@@ -542,7 +542,7 @@ func (r *Realm) constructValue(fn Value, args []Value) (Value, error) {
 		return Undefined(), r.calleeError(fn, "is not a constructor")
 	}
 	o := fn.AsObject()
-	fd := o.internal.(*FunctionData)
+	fd := o.funcData()
 	if r.callDepth >= r.callDepthLimit() {
 		return Undefined(), r.RangeError("Maximum call stack size exceeded")
 	}
@@ -573,7 +573,7 @@ func (r *Realm) calleeError(fn Value, what string) error {
 	name := ""
 	if st := &r.interp; st.nframes > 0 && bytecode.DescribeCallee != nil {
 		if fr := &st.frames[st.nframes-1]; fr.fn != nil {
-			name = bytecode.DescribeCallee(fr.fn.internal.(*FunctionData).code, fr.pc)
+			name = bytecode.DescribeCallee(fr.fn.funcData().code, fr.pc)
 		}
 	}
 	if name == "" {
@@ -590,7 +590,7 @@ func (r *Realm) spreadArgs(top int, v Value) ([]Value, error) {
 		return nil, r.TypeError("internal: spread arguments are not an array")
 	}
 	o := v.AsObject()
-	n := int(o.internal.(*ArrayData).length)
+	n := int(o.arrayData().length)
 	st := &r.interp
 	if top+n > len(st.stack) {
 		if r.allocMax <= 0 {
@@ -622,14 +622,15 @@ func (r *Realm) appendSpread(arr *Object, v Value) error {
 	}
 	if it.IsObject() && pos.IsNumber() {
 		src := it.AsObject()
-		n := int(src.internal.(*ArrayData).length)
+		ad := src.arrayData()
+		n := int(ad.length)
 		for i := 0; i < n; i++ {
 			e, err := arrayElementAt(r, src, i)
 			if err != nil {
 				return err
 			}
 			arr.Push(r, e)
-			n = int(src.internal.(*ArrayData).length)
+			n = int(ad.length)
 			if err := interruptEvery(r, int64(i)); err != nil {
 				return err
 			}
@@ -736,7 +737,7 @@ func forInNext(keys, idx *Value, obj Value) (Value, bool) {
 	}
 	arr := keys.AsObject()
 	o := obj.AsObject()
-	list := arr.elements
+	list := arr.arrayData().elements
 	for i := int(idx.AsNumber()); i < len(list); i++ {
 		k := list[i]
 		*idx = IntValue(i + 1)
@@ -789,7 +790,7 @@ func (r *Realm) copyDataProps(target *Object, source Value, excluded Value) erro
 	}
 	var excl []PropertyKey
 	if excluded.IsObject() {
-		for _, k := range excluded.AsObject().elements {
+		for _, k := range excluded.AsObject().elementsSlice() {
 			pk, err := r.ToPropertyKey(k)
 			if err != nil {
 				return err

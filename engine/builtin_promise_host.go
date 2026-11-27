@@ -34,7 +34,7 @@ func (o *Object) PromiseResult() (state PromiseState, result Value, ok bool) {
 	if o.class != ClassPromise {
 		return PromisePending, Undefined(), false
 	}
-	d := o.internal.(*promiseData)
+	d := o.rawInternal().(*promiseData)
 	return d.state, d.result, true
 }
 

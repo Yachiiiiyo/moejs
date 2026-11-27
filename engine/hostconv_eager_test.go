@@ -223,11 +223,11 @@ func (a *eagerArena) str(g string) *String {
 		s = new(String)
 	}
 	if isASCII(g) {
-		*s = String{s: g, n: int32(len(g)), kind: strASCII}
+		*s = makeASCIIString(g)
 		return s
 	}
 	u := appendUTF16(make([]uint16, 0, len(g)), g)
-	*s = String{u: u, n: int32(len(u)), kind: strUTF16}
+	*s = makeUTF16String(u)
 	return s
 }
 
@@ -416,7 +416,7 @@ func eagerBuildMap[V any, C eagerValueConv[V]](st *eagerState, entries []hostPai
 			}
 			slots[i] = ev
 		}
-		o.slots = slots
+		o.setSlots(slots)
 	}
 	for i := range indexKeys {
 		ev, err := c.conv(st, indexKeys[i].v, depth+1)

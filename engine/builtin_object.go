@@ -147,7 +147,7 @@ func hasOnlyShapeProps(o *Object) bool {
 	if o.flags&flagHasLazy != 0 {
 		o.materializeHost()
 	}
-	return o.class == ClassObject && o.flags&(flagDict|flagHasLazy) == 0 && len(o.elements) == 0 && (o.dict == nil || o.dict.sparse == nil)
+	return o.class == ClassObject && o.flags&(flagDict|flagHasLazy) == 0 && o.hasNoElements()
 }
 
 // objectKeys implements Object.keys.
@@ -741,7 +741,7 @@ func (r *Realm) FromPropertyDescriptor(d PropertyDescriptor) Value {
 	} else {
 		x.buf = [4]Value{d.Value, Bool(d.Writable()), Bool(d.Enumerable()), Bool(d.Configurable())}
 	}
-	o.slots = x.buf[:]
+	o.setSlots(x.buf[:])
 	return ObjectValue(o)
 }
 

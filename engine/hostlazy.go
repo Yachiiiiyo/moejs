@@ -263,7 +263,7 @@ func (h *hostHeap) str(g string) *String {
 		return emptyString
 	}
 	slot := strSlot(g)
-	if s := h.strs[slot]; s != nil && sameGoString(s.s, g) {
+	if s := h.strs[slot]; s != nil && sameGoString(s.asciiStr(), g) {
 		return s
 	}
 	if len(h.strings) == cap(h.strings) {
@@ -298,7 +298,7 @@ func (h *hostHeap) mapNode(o *Object, src any) *Object {
 	o.proto = h.r.ObjectPrototype
 	o.class = ClassObject
 	o.flags = flagExtensible | flagDict | flagHasLazy | flagHostNode
-	o.internal = src
+	o.aux = src
 	return o
 }
 
@@ -311,8 +311,8 @@ func (h *hostHeap) sliceNode(a *arrayObject, src any, kind uint8, n int) *Object
 	o.class = ClassArray
 	o.flags = flagExtensible | flagDict | flagHasLazy | flagHostNode
 	a.ad = ArrayData{length: uint32(n), lengthWritable: true, host: kind}
-	o.internal = &a.ad
-	o.slots = boxedSliceOf(src).slots()
+	o.aux = &a.ad
+	o.slotPtr = boxedSliceOf(src).slotPtr()
 	return o
 }
 
@@ -510,13 +510,13 @@ func (o *Object) HostValue() (v any, ok bool) {
 // slots JavaScript replaced by adding a named property.
 func (o *Object) hostSrc() any {
 	if o.class == ClassArray {
-		b, ok := boxedSliceIn(o.slots)
+		b, ok := boxedSliceIn(o)
 		if !ok {
 			return nil
 		}
-		return b.slice(o.internal.(*ArrayData).host)
+		return b.slice(o.arrayData().host)
 	}
-	return o.internal
+	return o.rawInternal()
 }
 
 // materialize converts one level of the placeholder o in place.
@@ -526,7 +526,7 @@ func (h *hostHeap) materialize(o *Object) {
 	if o.class == ClassArray {
 		h.materializeArray(o)
 	} else {
-		switch m := o.internal.(type) {
+		switch m := o.rawInternal().(type) {
 		case map[string]any:
 			materializeMap(h, o, m, &h.anyPairs, hostConvAny{})
 		case map[string]string:
@@ -544,16 +544,17 @@ func (h *hostHeap) materializeArray(o *Object) {
 	} else {
 		o.shape = h.r.rootShapeFor(o.proto)
 	}
+	ad := o.arrayData()
 	switch x := o.hostSrc().(type) {
 	case []any:
 		if h.r.charge(int64(len(x))*allocValue) != nil {
 			return
 		}
 		items := h.valueSlice(len(x))
-		o.elements = items
+		ad.elements = items
 		for i, e := range x {
 			if h.r.allocMax > 0 && h.r.Interrupted() {
-				o.elements = items[:i]
+				ad.elements = items[:i]
 				return
 			}
 			v, err := h.child(e)
@@ -571,12 +572,12 @@ func (h *hostHeap) materializeArray(o *Object) {
 		items := h.valueSlice(len(x))
 		for i, m := range x {
 			if h.r.allocMax > 0 && h.r.Interrupted() {
-				o.elements = items[:i]
+				ad.elements = items[:i]
 				return
 			}
 			items[i] = h.mapChild(m)
 		}
-		o.elements = items
+		ad.elements = items
 	case []string:
 		if h.r.charge(int64(len(x))*allocValue) != nil {
 			return
@@ -584,12 +585,12 @@ func (h *hostHeap) materializeArray(o *Object) {
 		items := h.valueSlice(len(x))
 		for i, s := range x {
 			if h.r.allocMax > 0 && h.r.Interrupted() {
-				o.elements = items[:i]
+				ad.elements = items[:i]
 				return
 			}
 			items[i] = StringValue(h.str(s))
 		}
-		o.elements = items
+		ad.elements = items
 	}
 }
 
@@ -663,11 +664,7 @@ func materializeMap[V any, C hostConv[V]](h *hostHeap, o *Object, m map[string]V
 	}
 	if len(named) > maxShapeProps {
 		// Past what a shape holds: a dictionary from the start.
-		d := o.dict
-		if d == nil {
-			d = &dictProps{}
-			o.dict = d
-		}
+		d := o.ensureDict()
 		d.index = make(map[PropertyKey]int32, len(named))
 		d.entries = make([]dictEntry, 0, len(named))
 		for i := range named {
@@ -679,7 +676,8 @@ func materializeMap[V any, C hostConv[V]](h *hostHeap, o *Object, m map[string]V
 		if len(d.index) != len(d.entries) {
 			d.dropShadowed() // keys that decode to one atom (shadowHostKeys)
 		}
-		o.shape, o.slots = dictShape, nil
+		o.shape = dictShape
+		o.setSlots(nil)
 		o.flags |= flagDict
 		r.bumpEpoch(o)
 	} else if len(named) > 0 {
@@ -719,7 +717,8 @@ func materializeMap[V any, C hostConv[V]](h *hostHeap, o *Object, m map[string]V
 			if root != r.plainRoot {
 				shape = shape.rebase(r, root)
 			}
-			o.shape, o.slots = shape, slots
+			o.shape = shape
+			o.setSlots(slots)
 		}
 	}
 	for _, p := range pairs[len(named):] {
@@ -805,14 +804,17 @@ func (o *Object) hostUnchanged(depth int) bool {
 }
 
 func (o *Object) hostMapUnchanged(depth int) bool {
-	src := o.internal
+	src := o.rawInternal()
 	// Canonical array-index keys live in the elements (or the sparse map).
+	d := o.dictPtr()
 	var sparse map[uint32]propCell
-	if o.dict != nil {
-		sparse = o.dict.sparse
+	var elems []Value
+	if d != nil {
+		sparse = d.sparse
+		elems = d.elements
 	}
 	indices := len(sparse)
-	for _, v := range o.elements {
+	for _, v := range elems {
 		if !v.IsHole() {
 			indices++
 		}
@@ -822,18 +824,18 @@ func (o *Object) hostMapUnchanged(depth int) bool {
 		if len(props)+indices != hostLen(src) {
 			return false
 		}
+		slots := o.slotsSlice()
 		for i := range props {
-			if !hostPropMatches(src, props[i].key, props[i].attrs, o.slots[i]) {
+			if !hostPropMatches(src, props[i].key, props[i].attrs, slots[i]) {
 				return false
 			}
 		}
-		for _, v := range o.slots {
+		for _, v := range slots {
 			if !hostChildUnchanged(v, depth) {
 				return false
 			}
 		}
 	} else {
-		d := o.dict
 		if d == nil || len(d.entries)-d.dead+indices != hostLen(src) {
 			return false
 		}
@@ -854,7 +856,7 @@ func (o *Object) hostMapUnchanged(depth int) bool {
 	}
 	var buf [10]byte
 	attrs := o.elementAttrs()
-	for i, v := range o.elements {
+	for i, v := range elems {
 		if !v.IsHole() && (!hostEntryMatches(src, string(strconv.AppendUint(buf[:0], uint64(i), 10)), attrs, v) || !hostChildUnchanged(v, depth)) {
 			return false
 		}
@@ -870,10 +872,12 @@ func (o *Object) hostMapUnchanged(depth int) bool {
 func (o *Object) hostSliceUnchanged(depth int) bool {
 	src := o.hostSrc()
 	n := hostLen(src)
-	if src == nil || o.internal.(*ArrayData).length != uint32(n) || len(o.elements) != n || (o.dict != nil && len(o.dict.sparse) != 0) {
+	ad := o.arrayData()
+	d := o.dictPtr()
+	if src == nil || ad.length != uint32(n) || len(ad.elements) != n || (d != nil && len(d.sparse) != 0) {
 		return false
 	}
-	items := o.elements
+	items := ad.elements
 	switch x := src.(type) {
 	case []any:
 		for i, e := range x {
@@ -977,11 +981,11 @@ func hostContainerMatches(v Value, e any, n int, isNil, isArray bool) bool {
 	// elements is not one by itself (dictionary mode is checked below): an
 	// empty object that became a prototype or a WeakMap key has one (its
 	// root, its weak entries) and still matches.
-	if len(c.elements) != 0 || c.dict != nil && len(c.dict.sparse) != 0 {
+	if !c.hasNoElements() {
 		return false
 	}
 	if isArray {
-		return c.class == ClassArray && c.internal.(*ArrayData).length == 0
+		return c.class == ClassArray && c.arrayData().length == 0
 	}
 	return c.class == ClassObject && c.flags&flagDict == 0 && c.shape.count == 0
 }
@@ -1002,11 +1006,16 @@ func hostStringsMatch(v Value, list []string) bool {
 		return false
 	}
 	a := v.AsObject()
-	if a.class != ClassArray || a.internal.(*ArrayData).length != uint32(len(list)) || len(a.elements) != len(list) || (a.dict != nil && len(a.dict.sparse) != 0) {
+	if a.class != ClassArray {
+		return false
+	}
+	ad := a.arrayData()
+	d := a.dictPtr()
+	if ad.length != uint32(len(list)) || len(ad.elements) != len(list) || (d != nil && len(d.sparse) != 0) {
 		return false
 	}
 	for i, s := range list {
-		if !a.elements[i].IsString() || !hostStringEquals(a.elements[i].AsString(), s) {
+		if !ad.elements[i].IsString() || !hostStringEquals(ad.elements[i].AsString(), s) {
 			return false
 		}
 	}
@@ -1037,16 +1046,16 @@ func hostLen(src any) int {
 // (materialization replaced its bad bytes).
 func hostStringEquals(s *String, g string) bool {
 	if s.kind == strASCII {
-		return s.s == g
+		return s.asciiStr() == g
 	}
 	if s.kind == strLazy && s.lazyFlags&lazyValidUTF8 != 0 {
-		return s.s == g
+		return s.lazySrc() == g
 	}
 	f := s.flatten()
 	if f.kind == strASCII {
-		return f.s == g
+		return f.asciiStr() == g
 	}
-	u, i := f.u, 0
+	u, i := f.utf16Slice(), 0
 	for _, c := range g {
 		if c < 0x10000 {
 			if i >= len(u) || u[i] != uint16(c) {

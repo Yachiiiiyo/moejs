@@ -23,7 +23,7 @@ func (r *Realm) templateObject(k *bytecode.Const, e *ICEntry) *Object {
 	}
 	var slot *Value
 	if st := &r.interp; st.nframes > 0 {
-		fd := st.frames[st.nframes-1].fn.internal.(*FunctionData)
+		fd := st.frames[st.nframes-1].fn.funcData()
 		if fd.meta.dyn != 0 {
 			slot = &fd.meta.consts[constIndex(fd.code.Consts, k)]
 			if slot.IsObject() {
@@ -49,7 +49,7 @@ func (r *Realm) templateObject(k *bytecode.Const, e *ICEntry) *Object {
 	rawObj.Freeze(r)
 	o := r.NewArrayFromSlice(cooked)
 	o.shape = o.shape.addProperty(r, StringKey(AtomRaw), 0)
-	o.slots = append(o.slots, ObjectValue(rawObj))
+	o.appendSlot(ObjectValue(rawObj))
 	o.Freeze(r)
 	if slot != nil {
 		*slot = ObjectValue(o)

@@ -199,7 +199,7 @@ func (r *Realm) reclaimDyn(ds *dynState) {
 		if f.fn == nil {
 			continue
 		}
-		if fd, ok := f.fn.internal.(*FunctionData); ok && fd.meta != nil {
+		if fd, ok := f.fn.rawInternal().(*FunctionData); ok && fd.meta != nil {
 			if d := dynRootOf(fd.meta.root); d != nil && d.realm == r {
 				d.used = true
 				if ds.active == nil {

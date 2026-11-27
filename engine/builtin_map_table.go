@@ -106,9 +106,9 @@ func collHash(v Value) uint32 {
 	case v.IsString():
 		f := v.AsString().flatten()
 		if f.kind == strASCII {
-			h = maphash.String(collSeed, f.s)
+			h = maphash.String(collSeed, f.asciiStr())
 		} else {
-			h = maphash.Bytes(collSeed, utf16Bytes(f.u))
+			h = maphash.Bytes(collSeed, utf16Bytes(f.utf16Slice()))
 		}
 	case v.IsBigInt():
 		b := &v.AsBigInt().v

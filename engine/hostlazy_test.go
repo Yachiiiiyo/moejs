@@ -692,7 +692,7 @@ export function dict(x) { Object.defineProperty(x.maps, "k", { get() { return 1;
 	// Each slice type keeps its Go value in the node's empty slots.
 	for _, k := range []string{"messages", "list", "maps"} {
 		o := child(x, k).AsObject()
-		_, ok := boxedSliceIn(o.slots)
+		_, ok := boxedSliceIn(o)
 		assert.True(t, ok, "%s holds its slice", k)
 	}
 	f.callValues("named", x)
@@ -1026,9 +1026,9 @@ export function plain() {
 	assert.Same(t, &h.sentinel, o.shape)
 	assert.True(t, o.shape.isDict)
 	assert.Equal(t, flagExtensible|flagDict|flagHasLazy|flagHostNode, o.flags)
-	assert.Nil(t, o.dict)
-	assert.Empty(t, o.slots)
-	assert.Empty(t, o.elements)
+	assert.Nil(t, o.dictPtr())
+	assert.Empty(t, o.slotsSlice())
+	assert.Empty(t, o.elementsSlice())
 	assert.Nil(t, o.Internal(), "a map node's Go map is not its payload")
 
 	assert.Equal(t, "gpt-42", f.callValues("get", x))
@@ -1145,7 +1145,7 @@ func TestHostLazyArrayFastPaths(t *testing.T) {
 	list := mustFromGo(t, r, []any{"a", map[string]any{"k": 1.0}}).AsObject()
 	assert.True(t, plainArray(list))
 	assert.Zero(t, list.flags&flagHasLazy, "materialized")
-	assert.Len(t, list.elements, 2)
+	assert.Len(t, list.elementsSlice(), 2)
 	assert.False(t, plainArray(mustFromGo(t, r, map[string]any{"a": 1}).AsObject()))
 }
 
@@ -1207,7 +1207,7 @@ func TestHostLazyProtocolFastPaths(t *testing.T) {
 			list := h([]any{"a", 1.0})
 			assert.True(t, r.fastIterable(ObjectValue(list)))
 			assert.NotEqual(t, hostSentinelKey, list.shape.key, "iterating reads the elements")
-			assert.Len(t, list.elements, 2)
+			assert.Len(t, list.elementsSlice(), 2)
 
 			list = h([]any{"a", 1.0})
 			ctor, err := r.arraySpeciesCtor(list)

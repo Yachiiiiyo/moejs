@@ -71,7 +71,7 @@ func (r *Realm) newIteratorObject(proto *Object, class Class, target Value, kind
 	o.class = class
 	o.flags = flagExtensible
 	it.data = IteratorData{Target: target, Kind: kind}
-	o.internal = &it.data
+	o.aux = &it.data
 	return o
 }
 
@@ -107,7 +107,7 @@ func (r *Realm) createIterResult(value Value, done bool) Value {
 	o.class = ClassObject
 	o.flags = flagExtensible
 	res.slots = [2]Value{value, Bool(done)}
-	o.slots = res.slots[:]
+	o.setSlots(res.slots[:])
 	return ObjectValue(o)
 }
 
@@ -115,7 +115,7 @@ func (r *Realm) createIterResult(value Value, done bool) Value {
 // it checks the receiver's class and steps its IteratorData.
 func iteratorNext(r *Realm, this Value, class Class) (Value, error) {
 	if this.IsObject() && this.AsObject().class == class {
-		if d, ok := this.AsObject().internal.(*IteratorData); ok {
+		if d, ok := this.AsObject().rawInternal().(*IteratorData); ok {
 			v, done, err := d.Next(r)
 			if err != nil {
 				return Undefined(), err

@@ -82,7 +82,7 @@ func numberConstruct(r *Realm, args []Value, newTarget *Object) (Value, error) {
 	if err != nil {
 		return Undefined(), err
 	}
-	o.internal = &primitiveWrapper{value: n}
+	o.aux = &primitiveWrapper{value: n}
 	return ObjectValue(o), nil
 }
 
@@ -129,7 +129,7 @@ func thisNumberValue(r *Realm, this Value, method string) (float64, error) {
 		return this.AsNumber(), nil
 	}
 	if this.IsObject() && this.AsObject().class == ClassNumber {
-		return this.AsObject().internal.(*primitiveWrapper).value.AsNumber(), nil
+		return this.AsObject().rawInternal().(*primitiveWrapper).value.AsNumber(), nil
 	}
 	return 0, r.TypeError("Number.prototype.%s requires that 'this' be a Number", method)
 }

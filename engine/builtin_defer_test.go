@@ -57,7 +57,7 @@ func TestPrototypesDeferred(t *testing.T) {
 	assert.NotZero(t, r.MapPrototype.flags&flagHasLazy, "new Map() looks at no property")
 	callMethod(t, r, v, "set", IntValue(1), IntValue(2))
 	assert.Zero(t, r.MapPrototype.flags&flagHasLazy)
-	assert.Equal(t, 2, len(r.MapIteratorPrototype.slots), "Map.prototype defines %MapIteratorPrototype%")
+	assert.Equal(t, 2, len(r.MapIteratorPrototype.slotsSlice()), "Map.prototype defines %MapIteratorPrototype%")
 	assert.NotZero(t, r.SetPrototype.flags&flagHasLazy)
 	assert.NotZero(t, r.SymbolPrototype.flags&flagHasLazy)
 
@@ -112,7 +112,7 @@ func TestNamespacesByKey(t *testing.T) {
 	fx.call("f")
 	r := fx.r
 	assert.NotZero(t, r.Math.flags&flagHasLazy)
-	assert.Equal(t, 2, len(r.Math.slots))
+	assert.Equal(t, 2, len(r.Math.slotsSlice()))
 	assert.NotSame(t, r.plainRoot, r.Math.shape.root(), "a lazy namespace shares no shape")
 	reflect, _ := r.Global.GetProp(r, key(r, "Reflect"))
 	assert.Same(t, r.Math.shape.root(), reflect.AsObject().shape, "but the root of the namespaces")
@@ -150,20 +150,20 @@ func TestColdGlobalsShared(t *testing.T) {
 	r := NewRealmWith(RealmOptions{SharedIntrinsics: true})
 	g := r.Global
 	assert.NotZero(t, g.flags&flagHasLazy)
-	assert.Equal(t, len(sharedTpl.globalSlots), len(g.slots))
+	assert.Equal(t, len(sharedTpl.globalSlots), len(g.slotsSlice()))
 	late := 0
 	for _, install := range coldGlobalLate {
 		if install != nil {
 			late++
 		}
 	}
-	assert.Equal(t, len(sharedTpl.globalSlots)+len(coldGlobalKeys)-late, len(NewRealm().Global.slots))
+	assert.Equal(t, len(sharedTpl.globalSlots)+len(coldGlobalKeys)-late, len(NewRealm().Global.slotsSlice()))
 	v, ok := g.GetOwnDataValue(StringKey(AtomMapName))
 	assert.True(t, ok)
 	assert.Equal(t, ObjectValue(r.MapCtor), v)
 	assert.Equal(t, uint32(1<<len(coldGlobalKeys)-1)&^2, r.coldGlobals)
 	assert.NoError(t, g.SetProp(r, r.KeyFromGoString("utils"), IntValue(1)))
-	assert.Equal(t, len(sharedTpl.globalSlots)+2, len(g.slots), "a host global defines no cold binding")
+	assert.Equal(t, len(sharedTpl.globalSlots)+2, len(g.slotsSlice()), "a host global defines no cold binding")
 	names := func(r *Realm) []string {
 		var s []string
 		for _, k := range r.Global.OwnPropertyKeys() {
@@ -173,7 +173,7 @@ func TestColdGlobalsShared(t *testing.T) {
 	}
 	assert.ElementsMatch(t, append(names(NewRealm()), "utils"), names(r))
 	assert.Zero(t, g.flags&flagHasLazy)
-	assert.Nil(t, g.internal)
+	assert.Nil(t, g.rawInternal())
 
 	for src, res := range map[string]any{
 		"[typeof Symbol, typeof WeakRef, typeof structuredClone]":                                                                                      "function,function,function",
@@ -252,7 +252,7 @@ func TestLateGlobalsMutable(t *testing.T) {
 	r.ensureLate(StringKey(AtomEval))
 	assert.Zero(t, r.coldGlobals, "eval is a group of its own")
 	assert.Zero(t, g.flags&flagHasLazy)
-	assert.Nil(t, g.internal)
+	assert.Nil(t, g.rawInternal())
 
 	for src, res := range map[string]any{
 		"typeof structuredClone":            "function",

@@ -8,7 +8,7 @@ type arrayObject struct {
 }
 
 // initArray fills ao as a dense array over items with the realm's array
-// shape. The payload lives inside ao; o.internal points at it (an interior
+// shape. The payload lives inside ao; o.aux points at it (an interior
 // pointer, which the collector handles like any other).
 func (r *Realm) initArray(ao *arrayObject, items []Value, length uint32) *Object {
 	o := &ao.obj
@@ -16,9 +16,8 @@ func (r *Realm) initArray(ao *arrayObject, items []Value, length uint32) *Object
 	o.proto = o.shape.proto
 	o.class = ClassArray
 	o.flags = flagExtensible
-	o.elements = items
-	ao.ad = ArrayData{length: length, lengthWritable: true}
-	o.internal = &ao.ad
+	ao.ad = ArrayData{elements: items, length: length, lengthWritable: true}
+	o.aux = &ao.ad
 	return o
 }
 
@@ -146,7 +145,7 @@ func (o *Object) ArrayLength() uint32 {
 	if o.class != ClassArray {
 		return 0
 	}
-	return o.internal.(*ArrayData).length
+	return o.arrayData().length
 }
 
 // Elements exposes dense storage for fast iteration; entries may be holes and
@@ -154,7 +153,7 @@ func (o *Object) ArrayLength() uint32 {
 // unmaterialized host array (hostlazy.go) is materialized first.
 func (o *Object) Elements() []Value {
 	o.materializeHost()
-	return o.elements
+	return o.elementsSlice()
 }
 
 // IsDenseArray reports whether every index < length is present in dense
@@ -164,11 +163,12 @@ func (o *Object) IsDenseArray() bool {
 		return false
 	}
 	o.materializeHost()
-	ad := o.internal.(*ArrayData)
-	if int(ad.length) != len(o.elements) || (o.dict != nil && len(o.dict.sparse) != 0) {
+	ad := o.arrayData()
+	d := o.dictPtr()
+	if int(ad.length) != len(ad.elements) || (d != nil && len(d.sparse) != 0) {
 		return false
 	}
-	for _, v := range o.elements {
+	for _, v := range ad.elements {
 		if v.IsHole() {
 			return false
 		}
@@ -183,7 +183,7 @@ func (o *Object) Push(r *Realm, values ...Value) bool {
 	if o.flags&flagHasLazy != 0 {
 		o.materializeHost()
 	}
-	ad := o.internal.(*ArrayData)
+	ad := o.arrayData()
 	if !ad.lengthWritable || !o.IsExtensible() || o.flags&flagShared != 0 {
 		return false
 	}
@@ -195,7 +195,7 @@ func (o *Object) Push(r *Realm, values ...Value) bool {
 
 // arraySetLength implements ArraySetLength.
 func (o *Object) arraySetLength(r *Realm, desc PropertyDescriptor) (bool, error) {
-	ad := o.internal.(*ArrayData)
+	ad := o.arrayData()
 	if !desc.HasValue() {
 		cur, _ := o.GetOwnProperty(lengthKey)
 		return o.applyLengthAttrs(desc, &cur), nil
@@ -250,7 +250,7 @@ func (o *Object) applyLengthAttrs(desc PropertyDescriptor, cur *PropertyDescript
 		return false
 	}
 	if desc.HasWritable() && !desc.Writable() {
-		o.internal.(*ArrayData).lengthWritable = false
+		o.arrayData().lengthWritable = false
 	}
 	return true
 }
@@ -259,11 +259,12 @@ func (o *Object) applyLengthAttrs(desc PropertyDescriptor, cur *PropertyDescript
 // It stops at the first non-configurable element (setting length just above
 // it) and returns false, as ArraySetLength requires.
 func (o *Object) truncate(r *Realm, newLen uint32) bool {
-	ad := o.internal.(*ArrayData)
+	ad := o.arrayData()
 	denseConfigurable := o.elementAttrs()&attrConfigurable != 0
 	var sparse []uint32
-	if o.dict != nil {
-		sparse = o.dict.sparseKeys()
+	d := o.dictPtr()
+	if d != nil {
+		sparse = d.sparseKeys()
 	}
 	for i := len(sparse) - 1; i >= 0; i-- {
 		k := sparse[i]
@@ -275,12 +276,12 @@ func (o *Object) truncate(r *Realm, newLen uint32) bool {
 			r.bumpEpoch(o)
 			return false
 		}
-		if o.dict.sparse[k].attrs&attrConfigurable == 0 {
+		if d.sparse[k].attrs&attrConfigurable == 0 {
 			ad.length = k + 1
 			r.bumpEpoch(o)
 			return false
 		}
-		delete(o.dict.sparse, k)
+		delete(d.sparse, k)
 	}
 	if stop, ok := o.dropDense(int(newLen), denseConfigurable); !ok {
 		ad.length = stop
@@ -296,20 +297,21 @@ func (o *Object) truncate(r *Realm, newLen uint32) bool {
 // are not configurable and one is present in that range, only the holes above
 // the highest present element are removed and (itsIndex+1, false) is returned.
 func (o *Object) dropDense(from int, configurable bool) (uint32, bool) {
-	if from >= len(o.elements) {
+	ad := o.arrayData()
+	if from >= len(ad.elements) {
 		return 0, true
 	}
 	if !configurable {
-		for i := len(o.elements) - 1; i >= from; i-- {
-			if !o.elements[i].IsHole() {
-				clear(o.elements[i+1:])
-				o.elements = o.elements[:i+1]
+		for i := len(ad.elements) - 1; i >= from; i-- {
+			if !ad.elements[i].IsHole() {
+				clear(ad.elements[i+1:])
+				ad.elements = ad.elements[:i+1]
 				return uint32(i) + 1, false
 			}
 		}
 	}
-	clear(o.elements[from:])
-	o.elements = o.elements[:from]
+	clear(ad.elements[from:])
+	ad.elements = ad.elements[:from]
 	return 0, true
 }
 

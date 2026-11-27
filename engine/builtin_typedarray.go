@@ -155,7 +155,7 @@ func typedArrayKey(key PropertyKey) bool {
 // and getOwnCell finds none in the shape: DefineOwnProperty and Set send
 // every typedArrayKey key to typedArrayDefine and typedArraySet.
 func typedArrayOwnCell(o *Object, key PropertyKey) (propCell, bool) {
-	ta := o.internal.(*typedArray)
+	ta := o.rawInternal().(*typedArray)
 	if i, ok := ta.index(key); ok {
 		return propCell{value: ta.at(i), attrs: attrDefault}, true
 	}
@@ -166,7 +166,7 @@ func typedArrayOwnCell(o *Object, key PropertyKey) (propCell, bool) {
 // Number key f (TypedArrayGetElement): every Number is a canonical numeric
 // string.
 func typedArrayGetNumber(o *Object, f float64) Value {
-	ta := o.internal.(*typedArray)
+	ta := o.rawInternal().(*typedArray)
 	if f >= 0 && f < float64(ta.length()) {
 		if i := int(f); float64(i) == f {
 			return ta.at(i)
@@ -179,7 +179,7 @@ func typedArrayGetNumber(o *Object, f float64) Value {
 // key f with o as the receiver (TypedArraySetElement): the value is
 // converted even when f is not a valid index.
 func (r *Realm) typedArraySetNumber(o *Object, f float64, v Value) error {
-	ta := o.internal.(*typedArray)
+	ta := o.rawInternal().(*typedArray)
 	u, err := r.toRaw(ta.kind, v)
 	if err != nil {
 		return err
@@ -208,7 +208,7 @@ func (r *Realm) typedArraySetElement(ta *typedArray, i int, v Value) error {
 // typedArraySet implements [[Set]] of the typed array obj for a
 // typedArrayKey key.
 func (r *Realm) typedArraySet(obj *Object, key PropertyKey, v Value, receiver Value) (bool, error) {
-	ta := obj.internal.(*typedArray)
+	ta := obj.rawInternal().(*typedArray)
 	if receiver.IsObject() && receiver.AsObject() == obj {
 		u, err := r.toRaw(ta.kind, v)
 		if err != nil {
@@ -233,7 +233,7 @@ func (r *Realm) typedArraySet(obj *Object, key PropertyKey, v Value, receiver Va
 // typedArrayDefine implements [[DefineOwnProperty]] of the typed array o for
 // a typedArrayKey key.
 func (r *Realm) typedArrayDefine(o *Object, key PropertyKey, desc PropertyDescriptor) (bool, error) {
-	ta := o.internal.(*typedArray)
+	ta := o.rawInternal().(*typedArray)
 	if _, ok := ta.index(key); !ok {
 		return false, nil
 	}
@@ -260,7 +260,7 @@ const maxTypedArrayKeys = 1 << 24
 
 // typedArrayKeysLimit checks the typed array o against maxTypedArrayKeys.
 func (r *Realm) typedArrayKeysLimit(o *Object) error {
-	if o.internal.(*typedArray).length() > maxTypedArrayKeys {
+	if o.rawInternal().(*typedArray).length() > maxTypedArrayKeys {
 		return r.RangeError("Too many properties to enumerate")
 	}
 	return nil
@@ -277,7 +277,7 @@ func (r *Realm) typedArraySetIntegrity(o *Object, frozen bool) error {
 	if !ok {
 		return r.TypeError("Cannot prevent extensions on a length-tracking typed array or one over a resizable buffer")
 	}
-	if o.internal.(*typedArray).length() > 0 {
+	if o.rawInternal().(*typedArray).length() > 0 {
 		if frozen {
 			return r.TypeError("Cannot freeze array buffer views with elements")
 		}
@@ -348,7 +348,7 @@ func installTypedArrays(r *Realm, b *binaryIntrinsics, d *binaryDefs) {
 func (r *Realm) arrayToStringFn() Value {
 	v := bootstrapOwnValue(r.ArrayPrototype, StringKey(AtomToString))
 	if v.IsObject() {
-		if fd, ok := v.AsObject().internal.(*FunctionData); ok && fd.kind == FuncNative &&
+		if fd, ok := v.AsObject().rawInternal().(*FunctionData); ok && fd.kind == FuncNative &&
 			reflect.ValueOf(fd.native).Pointer() == reflect.ValueOf(arrayProtoToString).Pointer() {
 			return v
 		}
@@ -380,7 +380,7 @@ func typedArrayAbstractConstruct(r *Realm, args []Value, newTarget *Object) (Val
 // typedArrayToStringTag implements get %TypedArray%.prototype[@@toStringTag].
 func typedArrayToStringTag(r *Realm, this Value, args []Value) (Value, error) {
 	if this.IsObject() && this.AsObject().class == ClassTypedArray {
-		return StringValue(typedArrayCtorNames[this.AsObject().internal.(*typedArray).kind]), nil
+		return StringValue(typedArrayCtorNames[this.AsObject().rawInternal().(*typedArray).kind]), nil
 	}
 	return Undefined(), nil
 }
@@ -392,7 +392,7 @@ func typedArrayToStringTag(r *Realm, this Value, args []Value) (Value, error) {
 func (r *Realm) newTypedArrayObject(proto *Object, kind elemType, buf *Object, offset, byteLength int) *Object {
 	r.markPrototype(proto)
 	to := &typedArrayObject{ta: typedArray{
-		view: dataView{buf: buf, data: buf.internal.(*arrayBuffer), offset: offset, length: byteLength},
+		view: dataView{buf: buf, data: buf.rawInternal().(*arrayBuffer), offset: offset, length: byteLength},
 		kind: kind,
 	}}
 	o := &to.obj
@@ -400,7 +400,7 @@ func (r *Realm) newTypedArrayObject(proto *Object, kind elemType, buf *Object, o
 	o.proto = proto
 	o.class = ClassTypedArray
 	o.flags = flagExtensible
-	o.internal = &to.ta
+	o.aux = &to.ta
 	return o
 }
 
@@ -466,7 +466,7 @@ func (r *Realm) constructTypedArray(kind elemType, args []Value, newTarget *Obje
 	src := first.AsObject()
 	switch src.class {
 	case ClassTypedArray:
-		return r.typedArrayFromTypedArray(proto, kind, src.internal.(*typedArray))
+		return r.typedArrayFromTypedArray(proto, kind, src.rawInternal().(*typedArray))
 	case ClassArrayBuffer, ClassSharedArrayBuffer:
 		return r.typedArrayFromBuffer(proto, kind, src, Arg(args, 1), Arg(args, 2))
 	}
@@ -490,7 +490,7 @@ func (r *Realm) constructTypedArray(kind elemType, args []Value, newTarget *Obje
 	if err != nil {
 		return nil, err
 	}
-	ta := o.internal.(*typedArray)
+	ta := o.rawInternal().(*typedArray)
 	for i, v := range vals {
 		if err := interruptEvery(r, int64(i)); err != nil {
 			return nil, err
@@ -522,7 +522,7 @@ func (r *Realm) typedArrayFromTypedArray(proto *Object, kind elemType, src *type
 	if err != nil {
 		return nil, err
 	}
-	ta := o.internal.(*typedArray)
+	ta := o.rawInternal().(*typedArray)
 	if src.kind == kind {
 		return o, r.copyBytes(ta.bytes(0, n), src.bytes(0, n))
 	}
@@ -554,7 +554,7 @@ func (r *Realm) convertElements(dst *typedArray, di int, src *typedArray, si, n 
 
 // typedArrayFromBuffer implements InitializeTypedArrayFromArrayBuffer.
 func (r *Realm) typedArrayFromBuffer(proto *Object, kind elemType, bufObj *Object, byteOffset, length Value) (*Object, error) {
-	buf := bufObj.internal.(*arrayBuffer)
+	buf := bufObj.rawInternal().(*arrayBuffer)
 	size := int64(elemSize[kind])
 	off, err := r.ToIndex(byteOffset)
 	if err != nil {
@@ -601,11 +601,12 @@ func (r *Realm) typedArrayFromBuffer(proto *Object, kind elemType, bufObj *Objec
 // BigInt type), converting them as the iterator yields them is
 // unobservable. ok is false when the path does not apply.
 func (r *Realm) typedArrayFromDense(proto *Object, kind elemType, arr *Object) (o *Object, ok bool, err error) {
-	n := int(arr.internal.(*ArrayData).length)
-	if n > len(arr.elements) {
+	ad := arr.arrayData()
+	n := int(ad.length)
+	if n > len(ad.elements) {
 		return nil, false, nil
 	}
-	elems := arr.elements[:n]
+	elems := ad.elements[:n]
 	big := kind.isBigInt()
 	for i, v := range elems {
 		if err := interruptEvery(r, int64(i)); err != nil {
@@ -618,7 +619,7 @@ func (r *Realm) typedArrayFromDense(proto *Object, kind elemType, arr *Object) (
 	if o, err = r.allocTypedArray(proto, kind, int64(n)); err != nil {
 		return nil, true, err
 	}
-	ta := o.internal.(*typedArray)
+	ta := o.rawInternal().(*typedArray)
 	for i, v := range elems {
 		if err := interruptEvery(r, int64(i)); err != nil {
 			return nil, true, err
@@ -671,7 +672,7 @@ func (r *Realm) typedArrayFromArrayLike(proto *Object, kind elemType, src *Objec
 	if err != nil {
 		return nil, err
 	}
-	ta := o.internal.(*typedArray)
+	ta := o.rawInternal().(*typedArray)
 	for i := int64(0); i < n; i++ {
 		if err := interruptEvery(r, i); err != nil {
 			return nil, err
@@ -694,7 +695,7 @@ func (r *Realm) typedArrayFromArrayLike(proto *Object, kind elemType, src *Objec
 func (r *Realm) validateTypedArray(v Value, method string) (*typedArray, int, error) {
 	if v.IsObject() {
 		if o := v.AsObject(); o.class == ClassTypedArray {
-			ta := o.internal.(*typedArray)
+			ta := o.rawInternal().(*typedArray)
 			if n := ta.length(); n >= 0 {
 				return ta, n, nil
 			}
@@ -746,7 +747,7 @@ func (r *Realm) typedArrayCreateLength(c *Object, n int64, method string) (*Obje
 // typedArraySpeciesCreate implements TypedArraySpeciesCreate(o, args): the
 // result must have o's content type.
 func (r *Realm) typedArraySpeciesCreate(o *Object, args []Value, method string) (*Object, *typedArray, error) {
-	kind := o.internal.(*typedArray).kind
+	kind := o.rawInternal().(*typedArray).kind
 	c, err := r.speciesConstructor(o, r.binaryIntr().typedArrayCtors[kind])
 	if err != nil {
 		return nil, nil, err
@@ -776,7 +777,7 @@ func (r *Realm) typedArrayCreateSameType(kind elemType, n int) (*Object, *typedA
 	if err != nil {
 		return nil, nil, err
 	}
-	return o, o.internal.(*typedArray), nil
+	return o, o.rawInternal().(*typedArray), nil
 }
 
 // --- %TypedArray%.from and of ------------------------------------------------------
@@ -899,7 +900,7 @@ func (o *Object) IsUint8Array() bool {
 	if o == nil || o.class != ClassTypedArray {
 		return false
 	}
-	ta, ok := o.internal.(*typedArray)
+	ta, ok := o.rawInternal().(*typedArray)
 	return ok && ta.kind == elemUint8
 }
 
@@ -911,7 +912,7 @@ func (o *Object) Uint8ArrayBytes() ([]byte, bool) {
 	if o == nil || o.class != ClassTypedArray {
 		return nil, false
 	}
-	ta, ok := o.internal.(*typedArray)
+	ta, ok := o.rawInternal().(*typedArray)
 	if !ok || ta.kind != elemUint8 {
 		return nil, false
 	}
@@ -936,7 +937,7 @@ func (o *Object) BytesView() ([]byte, bool) {
 	}
 	switch o.class {
 	case ClassTypedArray:
-		ta, ok := o.internal.(*typedArray)
+		ta, ok := o.rawInternal().(*typedArray)
 		if !ok {
 			return nil, false
 		}
@@ -950,7 +951,7 @@ func (o *Object) BytesView() ([]byte, bool) {
 		}
 		return b[:len(b):len(b)], true
 	case ClassDataView:
-		dv, ok := o.internal.(*dataView)
+		dv, ok := o.rawInternal().(*dataView)
 		if !ok || dv.byteLength() < 0 {
 			return nil, false
 		}
@@ -960,7 +961,7 @@ func (o *Object) BytesView() ([]byte, bool) {
 		}
 		return b, true
 	case ClassArrayBuffer, ClassSharedArrayBuffer:
-		ab, ok := o.internal.(*arrayBuffer)
+		ab, ok := o.rawInternal().(*arrayBuffer)
 		if !ok || ab.detached {
 			return nil, false
 		}

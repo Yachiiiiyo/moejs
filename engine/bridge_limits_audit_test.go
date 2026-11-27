@@ -37,7 +37,7 @@ func TestCaptureAllocStackHostPlaceholderNoPanicAndNoMutation(t *testing.T) {
 				hostObj := hv.AsObject()
 				require.True(t, hostObj.flags&flagHasLazy != 0)
 				require.True(t, hostObj.flags&flagDict != 0)
-				require.Nil(t, hostObj.dict)
+				require.Nil(t, hostObj.dictPtr())
 
 				fn := r.NewNativeFunction(tc.fnName, 0, func(r *Realm, _ Value, _ []Value) (Value, error) {
 					return Undefined(), nil
@@ -557,7 +557,7 @@ func TestUnmarshalAndToGoIntoNoFalseResultTooLarge(t *testing.T) {
 func TestStructSizeInvariantsAudit(t *testing.T) {
 	assert.Equal(t, uintptr(320), unsafe.Sizeof(Realm{}))
 	assert.Equal(t, uintptr(120), unsafe.Sizeof(Shape{}))
-	assert.Equal(t, uintptr(96), unsafe.Sizeof(Object{}))
-	assert.Equal(t, uintptr(80), unsafe.Sizeof(String{}))
+	assert.Equal(t, uintptr(48), unsafe.Sizeof(Object{}))
+	assert.Equal(t, uintptr(48), unsafe.Sizeof(String{}))
 	assert.Equal(t, uintptr(16), unsafe.Sizeof(Value{}))
 }

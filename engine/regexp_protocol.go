@@ -131,7 +131,7 @@ func (r *Realm) pristineRegExp(rx *Object, mask uint32) *RegExpData {
 		}
 		for m := mask; m != 0; m &= m - 1 {
 			i := bits.TrailingZeros32(m)
-			if p.slots[g.slot[i]] != g.want[i] {
+			if p.slotAt(g.slot[i]) != g.want[i] {
 				return nil
 			}
 		}
@@ -820,7 +820,7 @@ func (r *Realm) newRegExpStringIterator(matcher *Object, s *String, global, full
 	o.proto = proto
 	o.class = ClassRegExpStringIterator
 	o.flags = flagExtensible
-	o.internal = &it.data
+	o.aux = &it.data
 	return o
 }
 
@@ -828,7 +828,7 @@ func (r *Realm) newRegExpStringIterator(matcher *Object, s *String, global, full
 func regexpStringIteratorNext(r *Realm, this Value, args []Value) (Value, error) {
 	var it *regexpStringIter
 	if this.IsObject() && this.AsObject().class == ClassRegExpStringIterator {
-		it, _ = this.AsObject().internal.(*regexpStringIter)
+		it, _ = this.AsObject().rawInternal().(*regexpStringIter)
 	}
 	if it == nil {
 		return Undefined(), r.TypeError("%%RegExpStringIteratorPrototype%%.next called on incompatible receiver %s", r.DisplayString(this))

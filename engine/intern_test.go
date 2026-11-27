@@ -126,9 +126,11 @@ var identityRuns atomic.Int32
 func contentIn(a, b *String) bool {
 	span := func(s *String) (uintptr, uintptr) {
 		if s.kind == strASCII {
-			return uintptr(unsafe.Pointer(unsafe.StringData(s.s))), uintptr(len(s.s))
+			str := s.asciiStr()
+			return uintptr(unsafe.Pointer(unsafe.StringData(str))), uintptr(len(str))
 		}
-		return uintptr(unsafe.Pointer(unsafe.SliceData(s.u))), 2 * uintptr(len(s.u))
+		u := s.utf16Slice()
+		return uintptr(unsafe.Pointer(unsafe.SliceData(u))), 2 * uintptr(len(u))
 	}
 	p, _ := span(a)
 	q, n := span(b)
@@ -167,7 +169,7 @@ func TestInternIdentityAcrossCopies(t *testing.T) {
 				if js.kind == strASCII {
 					return globalInternASCII.lookup(name)
 				}
-				return globalInternUTF16.lookup(utf16Key(js.u))
+				return globalInternUTF16.lookup(utf16Key(js.utf16Slice()))
 			}
 			require.Nil(t, lookup(), "the name is new to the process")
 			big := name + strings.Repeat(tc.fill, 4096)
@@ -198,7 +200,7 @@ func TestInternIdentityAcrossCopies(t *testing.T) {
 				}
 				cached := r.internCacheASCII[name]
 				if js.kind != strASCII {
-					cached = r.internCacheUTF16[utf16Key(js.u)]
+					cached = r.internCacheUTF16[utf16Key(js.utf16Slice())]
 				}
 				require.Same(t, atom, cached, "realm %d caches the atom", i)
 			}

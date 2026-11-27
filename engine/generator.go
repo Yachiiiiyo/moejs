@@ -118,11 +118,11 @@ func (r *Realm) genOp(fd *FunctionData, base int, w uint32, pc int) (int, error)
 		}
 		regs = st.stack[base:top:top]
 		regs[a] = ObjectValue(o)
-		g := o.internal.(*genFrame)
+		g := o.rawInternal().(*genFrame)
 		g.out = regs[a]
 		return pc, g.save(regs, pc)
 	case bytecode.Yield:
-		g := regs[b].AsObject().internal.(*genFrame)
+		g := regs[b].AsObject().rawInternal().(*genFrame)
 		out := regs[a]
 		if w>>24 == 0 {
 			out = r.createIterResult(out, false)
@@ -156,7 +156,7 @@ func (r *Realm) makeGeneratorFunction(o *Object) {
 		addProperty(r, StringKey(AtomLength), attrConfigurable).
 		addProperty(r, StringKey(AtomName), attrConfigurable).
 		addProperty(r, StringKey(AtomPrototype), attrWritable)
-	o.slots = append(o.slots, ObjectValue(r.NewObjectWithProto(gi.GeneratorPrototype)))
+	o.appendSlot(ObjectValue(r.NewObjectWithProto(gi.GeneratorPrototype)))
 }
 
 // newGenerator creates the generator of a call to fn with `this` this:
@@ -177,7 +177,7 @@ func (r *Realm) newGenerator(fn *Object, fd *FunctionData, this Value) (*Object,
 	}
 	gen := &generatorObject{g: genFrame{fn: fn, fd: fd, this: this, regs: make([]Value, nregs)}}
 	o := initObject(&gen.obj, ClassGenerator, r.rootShapeFor(proto))
-	o.internal = &gen.g
+	o.aux = &gen.g
 	return o, nil
 }
 
@@ -187,7 +187,7 @@ func (r *Realm) newGenerator(fn *Object, fd *FunctionData, this Value) (*Object,
 func (r *Realm) genResume(this, v, mode Value, method string) (Value, error) {
 	var g *genFrame
 	if this.IsObject() && this.AsObject().class == ClassGenerator {
-		g = this.AsObject().internal.(*genFrame)
+		g = this.AsObject().rawInternal().(*genFrame)
 	}
 	if g == nil {
 		return Undefined(), r.TypeError("Generator.prototype.%s called on incompatible receiver %s", method, r.DisplayString(this))

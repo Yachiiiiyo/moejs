@@ -88,7 +88,7 @@ export const rvk = rv.proxy;`)
 	}
 	require.False(t, a.r.IsForeign(nativeFn(b.r, func(Value, []Value) (Value, error) { return Undefined(), nil })))
 	require.False(t, a.r.IsForeign(IntValue(1)))
-	require.False(t, a.r.IsForeign(ObjectValue(&Object{class: ClassProxy, internal: &moduleNamespace{}})))
+	require.False(t, a.r.IsForeign(ObjectValue(&Object{class: ClassProxy, aux: &moduleNamespace{}})))
 	own, _ := a.env.GetBindingValue("f")
 	require.False(t, a.r.IsForeign(own))
 }
@@ -175,13 +175,14 @@ func checkUniqueKeys(t *testing.T, o *Object, name string) {
 	t.Helper()
 	seen := map[PropertyKey]bool{}
 	if o.flags&flagDict != 0 {
-		for _, e := range o.dict.entries {
+		d := o.dictPtr()
+		for _, e := range d.entries {
 			if e.live {
 				require.False(t, seen[e.key], "%s: %s twice", name, e.key.GoString())
 				seen[e.key] = true
 			}
 		}
-		require.Len(t, o.dict.index, len(seen), name)
+		require.Len(t, d.index, len(seen), name)
 		return
 	}
 	shadowed := false
@@ -265,7 +266,7 @@ func TestJSONParseAllocs(t *testing.T) {
 		o, err := r.JSONParse(FromGoString("{" + keys.String()[1:] + "}"))
 		require.NoError(t, err)
 		require.Len(t, r.ToGo(o), n)
-		require.Len(t, o.AsObject().slots, n)
+		require.Len(t, o.AsObject().slotsSlice(), n)
 	}
 	// A failed parse leaves nothing on the kept stack.
 	require.Error(t, parse(`{"a":{"b":[1,{"c":"x","d":`))

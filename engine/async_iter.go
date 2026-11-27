@@ -210,14 +210,14 @@ func (r *Realm) newAsyncFromSyncIterator(it, next Value) Value {
 	w := &asyncFromSyncIter{it: it, next: next}
 	proto := r.asyncIntr().AsyncFromSyncIteratorPrototype
 	o := initObject(&w.obj, ClassObject, r.rootShapeFor(proto))
-	o.internal = w
+	o.aux = w
 	return ObjectValue(o)
 }
 
 // asyncFromSyncThis returns the record of the async-from-sync iterator
 // this (the methods are unreachable from programs).
 func asyncFromSyncThis(this Value) *asyncFromSyncIter {
-	return this.AsObject().internal.(*asyncFromSyncIter)
+	return this.AsObject().rawInternal().(*asyncFromSyncIter)
 }
 
 // asyncFromSyncNext implements %AsyncFromSyncIteratorPrototype%.next(value).

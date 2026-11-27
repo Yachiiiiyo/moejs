@@ -16,18 +16,17 @@ type boxedSlice struct{ p unsafe.Pointer }
 
 func boxedSliceOf(v any) boxedSlice { return boxedSlice{(*[2]unsafe.Pointer)(unsafe.Pointer(&v))[1]} }
 
-// slots returns an empty slots slice whose data pointer is b, the form in
-// which an array node keeps its Go slice. Nothing reads through the pointer
-// of an empty slice, and the collector keeps the boxed header alive through
-// it like any other pointer to the start of an allocation.
-func (b boxedSlice) slots() []Value { return unsafe.Slice((*Value)(b.p), 0) }
+// slotPtr returns b as a *Value pointer to store in Object.slotPtr with
+// slotLen == 0 and slotCap == 0. Nothing dereferences slotPtr when
+// slotCap == 0, and the collector keeps the boxed header alive through it
+// like any other pointer to the start of an allocation.
+func (b boxedSlice) slotPtr() *Value { return (*Value)(b.p) }
 
-// boxedSliceIn returns the boxed slice an array node's slots hold. Slots
-// JavaScript gave a named property have capacity, and ones it emptied again
-// by turning the array into a dictionary are nil; neither holds one.
-func boxedSliceIn(slots []Value) (boxedSlice, bool) {
-	p := unsafe.Pointer(unsafe.SliceData(slots))
-	return boxedSlice{p}, p != nil && cap(slots) == 0
+// boxedSliceIn returns the boxed slice an array node's slotPtr holds. Objects
+// JavaScript gave a named property have slotCap > 0, and ones it emptied again
+// by turning the array into a dictionary have slotPtr == nil; neither holds one.
+func boxedSliceIn(o *Object) (boxedSlice, bool) {
+	return boxedSlice{unsafe.Pointer(o.slotPtr)}, o.slotPtr != nil && o.slotCap == 0
 }
 
 // hostSliceTypes are the type words of the host slice kinds.

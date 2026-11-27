@@ -104,15 +104,17 @@ func (p *jsonParser) plain(lit string) *String {
 		return emptyString
 	}
 	if len(lit) > jsonShortMax {
-		return &String{s: lit, n: int32(len(lit)), kind: strASCII, jsonPlain: true}
+		s := makeASCIIStringPlain(lit)
+		return &s
 	}
 	slot := strSlot(lit)
-	if s := p.short[slot]; s != nil && s.s == lit {
+	if s := p.short[slot]; s != nil && s.asciiStr() == lit {
 		return s
 	}
-	s := &String{s: lit, n: int32(len(lit)), kind: strASCII, jsonPlain: true}
-	p.short[slot] = s
-	return s
+	s := makeASCIIStringPlain(lit)
+	sp := &s
+	p.short[slot] = sp
+	return sp
 }
 
 // quoteASCII writes the quoted body of the ASCII string str. The interrupt

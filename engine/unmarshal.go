@@ -204,7 +204,7 @@ func (d *jsonDecoder) kind(v Value) (k int, ok bool) {
 			return jkHost, true
 		case o.class == ClassArray:
 			return jkArray, true
-		case len(o.elements) == 0 && (o.dict == nil || o.dict.sparse == nil):
+		case o.hasNoElements():
 			return jkObject, true
 		}
 	}
@@ -230,8 +230,8 @@ func togoKind(o *Object) (k int, ok bool) {
 	case o.flags&flagHasLazy != 0: // ToGo materializes it
 	case o.class == ClassArray:
 		return jkArray, true
-	case o.class == ClassObject && (o.internal == nil || o.flags&flagHostNode != 0) &&
-		len(o.elements) == 0 && (o.dict == nil || o.dict.sparse == nil):
+	case o.class == ClassObject && (o.rawInternal() == nil || o.flags&flagHostNode != 0) &&
+		o.hasNoElements():
 		return jkObject, true
 	}
 	return 0, false
@@ -608,13 +608,14 @@ func (d *jsonDecoder) plain(v Value, depth int) bool {
 		})
 	case k == jkArray:
 		a := v.AsObject()
-		if int(a.internal.(*ArrayData).length) != len(a.elements) || a.dict != nil && len(a.dict.sparse) != 0 {
+		ad := a.arrayData()
+		if int(ad.length) != len(ad.elements) || (a.dictPtr() != nil && len(a.dictPtr().sparse) != 0) {
 			return false
 		}
-		if !d.checkNodesAhead(int64(len(a.elements))) || !d.within(2+int64(len(a.elements))) {
+		if !d.checkNodesAhead(int64(len(ad.elements))) || !d.within(2+int64(len(ad.elements))) {
 			return false
 		}
-		for _, e := range a.elements {
+		for _, e := range ad.elements {
 			if e.IsHole() || !d.plain(e, depth+1) {
 				return false
 			}
@@ -759,8 +760,9 @@ func (d *jsonDecoder) hostAny(o *Object, depth int) (any, bool) {
 // an accessor.
 func jsonMembers(o *Object, f func(key PropertyKey, v Value) bool) bool {
 	if o.flags&flagDict != 0 {
-		for i := range o.dict.entries {
-			e := &o.dict.entries[i]
+		d := o.dictPtr()
+		for i := range d.entries {
+			e := &d.entries[i]
 			if !e.live || e.cell.attrs&attrEnumerable == 0 || !e.key.IsString() {
 				continue
 			}
@@ -774,7 +776,7 @@ func jsonMembers(o *Object, f func(key PropertyKey, v Value) bool) bool {
 		if p.attrs&attrEnumerable == 0 || !p.key.IsString() {
 			continue
 		}
-		if p.attrs&attrAccessor != 0 || !f(p.key, o.slots[i]) {
+		if p.attrs&attrAccessor != 0 || !f(p.key, o.slotAt(uint32(i))) {
 			return false
 		}
 	}
@@ -785,14 +787,15 @@ func jsonMembers(o *Object, f func(key PropertyKey, v Value) bool) bool {
 // Unmarshal's array does: a slice grows by Grow(1) and keeps the elements
 // in its backing array, which are decoded into.
 func (d *jsonDecoder) array(a *Object, rv reflect.Value, depth int) bool {
-	n := int(a.internal.(*ArrayData).length)
-	if n != len(a.elements) || a.dict != nil && len(a.dict.sparse) != 0 {
+	ad := a.arrayData()
+	n := int(ad.length)
+	if n != len(ad.elements) || (a.dictPtr() != nil && len(a.dictPtr().sparse) != 0) {
 		return false
 	}
 	slice := rv.Kind() == reflect.Slice
 	i := 0
 	for ; i < n; i++ {
-		e := a.elements[i]
+		e := ad.elements[i]
 		if e.IsHole() {
 			return false
 		}
@@ -821,7 +824,7 @@ func (d *jsonDecoder) array(a *Object, rv reflect.Value, depth int) bool {
 	if n == 0 && slice {
 		rv.Set(reflect.MakeSlice(rv.Type(), 0, 0))
 	}
-	return len(a.elements) == n
+	return len(ad.elements) == n
 }
 
 // any is the value Unmarshal stores in an empty interface: map[string]any,
@@ -847,12 +850,13 @@ func (d *jsonDecoder) any(v Value, k int, depth int) (any, bool) {
 	}
 	o := v.AsObject()
 	if k == jkArray {
-		n := int(o.internal.(*ArrayData).length)
-		if n != len(o.elements) || o.dict != nil && len(o.dict.sparse) != 0 || !d.tick(n) {
+		ad := o.arrayData()
+		n := int(ad.length)
+		if n != len(ad.elements) || (o.dictPtr() != nil && len(o.dictPtr().sparse) != 0) || !d.tick(n) {
 			return nil, false
 		}
 		out := make([]any, n)
-		for i, e := range o.elements {
+		for i, e := range ad.elements {
 			if e.IsHole() {
 				return nil, false
 			}

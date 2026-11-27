@@ -64,11 +64,13 @@ func initHostString(dst *String, g string) {
 	}
 }
 
+const maxLazySrcLen = 1<<32 - 1
+
 // tryInitHostString initializes *dst from the non-empty Go string g without
 // allocating a decoded UTF-16 buffer for non-ASCII input, reporting false if
 // the UTF-16 code-unit length exceeds limit (preventing int32 wrap).
 func tryInitHostString(dst *String, g string, limit int) bool {
-	if int64(len(g)) > int64(limit)*3 {
+	if int64(len(g)) > int64(limit)*3 || int64(len(g)) > maxLazySrcLen {
 		return false
 	}
 	if len(g) >= jsonPlainMin {
@@ -77,7 +79,7 @@ func tryInitHostString(dst *String, g string, limit int) bool {
 			if len(g) > limit {
 				return false
 			}
-			*dst = String{s: g, n: int32(len(g)), kind: strASCII, jsonPlain: true}
+			*dst = makeASCIIStringPlain(g)
 			return true
 		}
 		if g[i] < 0x80 {
@@ -85,7 +87,7 @@ func tryInitHostString(dst *String, g string, limit int) bool {
 				if len(g) > limit {
 					return false
 				}
-				*dst = String{s: g, n: int32(len(g)), kind: strASCII}
+				*dst = makeASCIIString(g)
 				return true
 			}
 			n, valid, _ := scanHostUTF8(g, i+1, false)
@@ -96,7 +98,7 @@ func tryInitHostString(dst *String, g string, limit int) bool {
 			if valid {
 				flags |= lazyValidUTF8
 			}
-			*dst = String{s: g, n: int32(n), kind: strLazy, lazyFlags: flags}
+			*dst = makeLazyString(g, int32(n), flags)
 			return true
 		}
 		n, valid, plain := scanHostUTF8(g, i, true)
@@ -110,14 +112,14 @@ func tryInitHostString(dst *String, g string, limit int) bool {
 				flags |= lazyJSONPlain
 			}
 		}
-		*dst = String{s: g, n: int32(n), kind: strLazy, lazyFlags: flags}
+		*dst = makeLazyString(g, int32(n), flags)
 		return true
 	}
 	if isASCII(g) {
 		if len(g) > limit {
 			return false
 		}
-		*dst = String{s: g, n: int32(len(g)), kind: strASCII}
+		*dst = makeASCIIString(g)
 		return true
 	}
 	i := jsonScan(g, 0, swarMSB)
@@ -137,7 +139,7 @@ func tryInitHostString(dst *String, g string, limit int) bool {
 			flags |= lazyJSONPlain
 		}
 	}
-	*dst = String{s: g, n: int32(n), kind: strLazy, lazyFlags: flags}
+	*dst = makeLazyString(g, int32(n), flags)
 	return true
 }
 
@@ -265,15 +267,18 @@ func countWTF8Units(s string) (n int, hasLoneSurrogate bool) {
 // decodeLazy decodes a strLazy into a fresh flat *String (strASCII or
 // strUTF16). Called at most once per winning CAS in flattenSlow.
 func (s *String) decodeLazy() *String {
+	src := s.lazySrc()
 	switch s.lazyFlags & lazySrcMask {
 	case lazySrcUTF8:
-		u := appendUTF16(make([]uint16, 0, s.n), s.s)
-		return &String{u: u, n: s.n, kind: strUTF16}
+		u := appendUTF16(make([]uint16, 0, s.n), src)
+		res := makeUTF16String(u)
+		return &res
 	case lazySrcWTF8:
-		u := appendWTF8Units(make([]uint16, 0, s.n), s.s)
-		return &String{u: u, n: s.n, kind: strUTF16}
+		u := appendWTF8Units(make([]uint16, 0, s.n), src)
+		res := makeUTF16String(u)
+		return &res
 	case lazySrcJSON:
-		return decodeLazyJSON(s.s, int(s.n), s.lazyFlags&lazyASCII != 0)
+		return decodeLazyJSON(src, int(s.n), s.lazyFlags&lazyASCII != 0)
 	}
 	panic("moejs: unknown lazy string encoding")
 }
@@ -323,7 +328,8 @@ func decodeLazyJSON(src string, n int, ascii bool) *String {
 	}
 	u := make([]uint16, 0, n)
 	u = appendLazyJSONUnits(u, src)
-	return &String{u: u, n: int32(n), kind: strUTF16}
+	res := makeUTF16String(u)
+	return &res
 }
 
 // appendLazyJSONUnits appends the decoded UTF-16 code units of a validated
@@ -379,13 +385,14 @@ func appendLazyUnits(u []uint16, s *String) []uint16 {
 	if f := s.flat.Load(); f != nil {
 		return appendUnits(u, f)
 	}
+	src := s.lazySrc()
 	switch s.lazyFlags & lazySrcMask {
 	case lazySrcUTF8:
-		return appendUTF16(u, s.s)
+		return appendUTF16(u, src)
 	case lazySrcWTF8:
-		return appendWTF8Units(u, s.s)
+		return appendWTF8Units(u, src)
 	case lazySrcJSON:
-		return appendLazyJSONUnits(u, s.s)
+		return appendLazyJSONUnits(u, src)
 	}
 	panic("moejs: unknown lazy string encoding")
 }

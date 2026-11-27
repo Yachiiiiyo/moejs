@@ -220,7 +220,7 @@ func (r *Realm) hostShapeKey(k string, nonASCII *bool) (*String, string) {
 		*nonASCII = true
 		return a, bytesToString([]byte(k))
 	}
-	return a, a.s
+	return a, a.asciiStr()
 }
 
 // hostShadowNames key the Go map entries another entry shadows (shadowHostKeys):
@@ -553,7 +553,7 @@ func (r *Realm) toGoContainer(o *Object, v Value, st *toGoState) (any, error) {
 		}
 		return out, nil
 	}
-	if c, ok := o.internal.(*collection); ok {
+	if c, ok := o.rawInternal().(*collection); ok {
 		return r.collectionToGo(o, c, st)
 	}
 	if o.class == ClassProxy {
@@ -586,7 +586,7 @@ func (r *Realm) toGoContainer(o *Object, v Value, st *toGoState) (any, error) {
 			}
 			var ev Value
 			if o.shape == shape && p.attrs&attrAccessor == 0 {
-				ev = o.slots[i]
+				ev = o.slotAt(uint32(i))
 			} else {
 				var err error
 				if ev, err = o.Get(r, p.key, v); err != nil {

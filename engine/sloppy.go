@@ -33,7 +33,7 @@ func (r *Realm) sloppyOp(fd *FunctionData, base int, w uint32, pc int) (int, err
 		g := r.Global
 		e := &r.ic[fd.icBase+x>>16]
 		if g.shape == e.Shape && r.protoEpoch == e.Epoch {
-			g.slots[e.Slot()] = regs[a]
+			g.setSlotAt(e.Slot(), regs[a])
 			return pc + 1, nil
 		}
 		return pc + 1, r.setGlobalSloppy(keys[uint16(x)], regs[a], e)
@@ -60,7 +60,7 @@ func (r *Realm) sloppyOp(fd *FunctionData, base int, w uint32, pc int) (int, err
 		g := r.Global
 		e := &r.ic[fd.icBase+x>>16]
 		if g.shape == e.Shape && r.protoEpoch == e.Epoch {
-			g.slots[e.Slot()] = regs[a]
+			g.setSlotAt(e.Slot(), regs[a])
 			return pc + 1, nil
 		}
 		return pc + 1, r.setGlobalResolved(key, regs[a], e)
@@ -94,7 +94,7 @@ func (r *Realm) sloppyOp(fd *FunctionData, base int, w uint32, pc int) (int, err
 		o := t.AsObject()
 		e := &r.ic[fd.icBase+x>>16]
 		if o.shape == e.Shape && r.protoEpoch == e.Epoch {
-			o.slots[e.Slot()] = v
+			o.setSlotAt(e.Slot(), v)
 			return pc + 1, nil
 		}
 		return pc + 1, r.setNamedSloppy(o, keys[uint16(x)], v, e)

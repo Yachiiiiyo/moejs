@@ -28,12 +28,13 @@ type dictEntry struct {
 // used as a WeakMap/WeakSet key, and the root shape of the objects whose
 // prototype the object is.
 type dictProps struct {
-	index   map[PropertyKey]int32 // named key -> position in entries
-	entries []dictEntry           // insertion order with tombstones
-	dead    int
-	sparse  map[uint32]propCell // indexed properties outside dense storage
-	weak    *weakSide           // entries of the weak collections keyed by the object (builtin_weak.go)
-	root    *Shape              // root shape of the realm-local objects inheriting from it (Realm.localRoot)
+	index    map[PropertyKey]int32 // named key -> position in entries
+	entries  []dictEntry           // insertion order with tombstones
+	dead     int
+	elements []Value             // dense indexed properties of non-ClassArray objects; Hole() marks absence
+	sparse   map[uint32]propCell // indexed properties outside dense storage
+	weak     *weakSide           // entries of the weak collections keyed by the object (builtin_weak.go)
+	root     *Shape              // root shape of the realm-local objects inheriting from it (Realm.localRoot)
 }
 
 func (d *dictProps) lookup(key PropertyKey) (*propCell, bool) {

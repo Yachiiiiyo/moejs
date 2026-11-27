@@ -49,7 +49,7 @@ func TestRopeStreamingLiveHeapAndAllocLinearity(t *testing.T) {
 	bufStr := bufVal.AsString()
 	// Ensure buf is not a deep chain of flattened ropes: at most 1 rope hop.
 	if bufStr.kind == strRope {
-		assert.NotEqual(t, strRope, bufStr.left.kind, "Concat should unwrap flattened left rope")
+		assert.NotEqual(t, strRope, bufStr.ropeLeft().kind, "Concat should unwrap flattened left rope")
 	}
 
 	// Verify Concat on an already-flattened ASCII rope charges 1x, not 2x.
@@ -67,7 +67,7 @@ func TestRopeStreamingLiveHeapAndAllocLinearity(t *testing.T) {
 	next, err := rBudget.Concat(rope, FromGoString(strings.Repeat("c", 2000)))
 	require.NoError(t, err)
 	require.Equal(t, strRope, next.kind)
-	assert.Same(t, rope.flat.Load(), next.left, "Concat must reference unwrapped flat string")
+	assert.Same(t, rope.flat.Load(), next.ropeLeft(), "Concat must reference unwrapped flat string")
 	wantCost := int64(10_000) + allocStringHdr + allocRopeNode
 	assert.Equal(t, wantCost, rBudget.AllocatedBytes(), "flattened ASCII rope must be charged 1x, not 2x")
 

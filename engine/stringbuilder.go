@@ -192,11 +192,11 @@ func (sb *StringBuilder) WriteString(s *String) {
 	}
 	f := s.flatten()
 	if f.kind == strASCII {
-		sb.writeASCIIBytes(f.s)
+		sb.writeASCIIBytes(f.asciiStr())
 		return
 	}
 	sb.upgrade()
-	sb.u = append(sb.u, f.u...)
+	sb.u = append(sb.u, f.utf16Slice()...)
 }
 
 // WriteUTF16 appends raw code units: one at a time until the first unit >=
@@ -220,7 +220,8 @@ func (sb *StringBuilder) String() *String {
 	if sb.b != nil {
 		b := sb.b
 		sb.b = nil
-		return &String{s: bytesToString(b), n: int32(len(b)), kind: strASCII}
+		res := makeASCIIString(bytesToString(b))
+		return &res
 	}
 	if sb.n == 0 {
 		return emptyString

@@ -103,7 +103,7 @@ func newASCIIBuf(n int) (*String, []byte) {
 	default:
 		s, b = &String{}, make([]byte, n)
 	}
-	*s = String{s: unsafe.String(unsafe.SliceData(b), n), n: int32(n), kind: strASCII}
+	*s = String{p1: unsafe.Pointer(unsafe.SliceData(b)), n: int32(n), kind: strASCII}
 	return s, b
 }
 

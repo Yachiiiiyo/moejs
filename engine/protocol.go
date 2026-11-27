@@ -79,7 +79,7 @@ const (
 // guardHolds reports whether g's property still holds its original value
 // (an accessor guard's want is the original accessor pair).
 func (r *Realm) guardHolds(g *protoGuard) bool {
-	return r.sharedIntrinsics || g.obj.shape == g.shape && g.obj.slots[g.slot] == g.want || g.rearm()
+	return r.sharedIntrinsics || g.obj.shape == g.shape && g.obj.slotAt(g.slot) == g.want || g.rearm()
 }
 
 // rearm re-resolves g after its object changed shape or the slot changed.
@@ -95,7 +95,7 @@ func (g *protoGuard) rearm() bool {
 		return ok && (c.attrs&attrAccessor != 0) == accessor && c.value == g.want
 	}
 	slot, attrs, ok := o.shape.Lookup(g.key)
-	if !ok || (attrs&attrAccessor != 0) != accessor || o.slots[slot] != g.want {
+	if !ok || (attrs&attrAccessor != 0) != accessor || o.slotAt(slot) != g.want {
 		return false
 	}
 	g.shape, g.slot = o.shape, slot

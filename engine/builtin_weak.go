@@ -65,13 +65,14 @@ func sideOf(key Value, create bool) (side *weakSide, carried bool) {
 		if o.IsShared() {
 			return nil, false
 		}
-		if o.dict == nil {
+		d := o.dictPtr()
+		if d == nil {
 			if !create {
 				return nil, true
 			}
-			o.dict = &dictProps{}
+			d = o.ensureDict()
 		}
-		slot = &o.dict.weak
+		slot = &d.weak
 	}
 	if *slot == nil && create {
 		*slot = &weakSide{}
@@ -166,7 +167,7 @@ func (r *Realm) newWeakCollection(proto *Object, class Class) (*Object, *weakCol
 	o.class = class
 	o.flags = flagExtensible
 	co.data.self = weak.Make(&co.data)
-	o.internal = &co.data
+	o.aux = &co.data
 	return o, &co.data
 }
 
@@ -175,7 +176,7 @@ func (r *Realm) newWeakCollection(proto *Object, class Class) (*Object, *weakCol
 func thisWeakColl(r *Realm, this Value, class Class, method string) (*weakColl, error) {
 	if this.IsObject() {
 		if o := this.AsObject(); o.class == class {
-			if c, ok := o.internal.(*weakColl); ok {
+			if c, ok := o.rawInternal().(*weakColl); ok {
 				return c, nil
 			}
 		}
@@ -445,7 +446,7 @@ func weakRefConstruct(r *Realm, args []Value, newTarget *Object) (Value, error) 
 	o.proto = proto
 	o.class = ClassWeakRef
 	o.flags = flagExtensible
-	o.internal = &wo.data
+	o.aux = &wo.data
 	d := &wo.data
 	switch {
 	case t.IsSymbol() && t.AsSymbol().wellKnown, t.IsObject() && t.AsObject().IsShared():
@@ -462,7 +463,7 @@ func weakRefConstruct(r *Realm, args []Value, newTarget *Object) (Value, error) 
 // weakRefProtoDeref implements WeakRef.prototype.deref.
 func weakRefProtoDeref(r *Realm, this Value, args []Value) (Value, error) {
 	if this.IsObject() && this.AsObject().class == ClassWeakRef {
-		if d, ok := this.AsObject().internal.(*weakRefData); ok {
+		if d, ok := this.AsObject().rawInternal().(*weakRefData); ok {
 			v := d.target()
 			if !v.IsUndefined() {
 				r.keepDuringJob(d, v)

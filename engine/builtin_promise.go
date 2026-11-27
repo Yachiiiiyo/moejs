@@ -121,7 +121,7 @@ func (r *Realm) allocPromise(proto *Object) *Object {
 	o.proto = proto
 	o.class = ClassPromise
 	o.flags = flagExtensible
-	o.internal = &po.data
+	o.aux = &po.data
 	return o
 }
 
@@ -168,7 +168,7 @@ func (r *Realm) rejectPromise(p *Object, reason Value) { r.settlePromise(p, reas
 // settlePromise implements FulfillPromise and RejectPromise, queueing the
 // reactions in the order they were added.
 func (r *Realm) settlePromise(p *Object, v Value, rejected bool) {
-	d := p.internal.(*promiseData)
+	d := p.rawInternal().(*promiseData)
 	if d.state != PromisePending {
 		return
 	}
@@ -194,7 +194,7 @@ func (r *Realm) settlePromise(p *Object, v Value, rejected bool) {
 
 // performPromiseThen implements PerformPromiseThen with the reaction re.
 func (r *Realm) performPromiseThen(p *Object, re *promiseReaction) {
-	d := p.internal.(*promiseData)
+	d := p.rawInternal().(*promiseData)
 	switch d.state {
 	case PromisePending:
 		if d.last == nil {

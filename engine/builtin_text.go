@@ -153,7 +153,7 @@ func textEncoderEncode(r *Realm, this Value, args []Value) (Value, error) {
 	if err != nil {
 		return Undefined(), err
 	}
-	if _, _, err := r.encodeUTF8(o.internal.(*typedArray).viewed(), s); err != nil {
+	if _, _, err := r.encodeUTF8(o.rawInternal().(*typedArray).viewed(), s); err != nil {
 		return Undefined(), err
 	}
 	return ObjectValue(o), nil
@@ -177,7 +177,7 @@ func textEncoderEncodeInto(r *Realm, this Value, args []Value) (Value, error) {
 	}
 	var ta *typedArray
 	if args[1].IsObject() {
-		ta, _ = args[1].AsObject().internal.(*typedArray)
+		ta, _ = args[1].AsObject().rawInternal().(*typedArray)
 	}
 	if ta == nil || ta.kind != elemUint8 {
 		return Undefined(), r.TypeError("%s: the destination is not a Uint8Array", method)
@@ -193,7 +193,7 @@ func textEncoderEncodeInto(r *Realm, this Value, args []Value) (Value, error) {
 // counted as U+FFFD, honouring the interrupt flag on long strings.
 func (r *Realm) utf8Length(s *String) (int, error) {
 	if s.kind == strLazy && s.lazyFlags&lazyValidUTF8 != 0 {
-		return len(s.s), nil
+		return int(s.srcLen), nil
 	}
 	if s.IsASCII() {
 		return s.Len(), nil
@@ -391,7 +391,7 @@ func textDecoderConstruct(r *Realm, args []Value, newTarget *Object) (Value, err
 	o.proto = proto
 	o.class = ClassTextDecoder
 	o.flags = flagExtensible
-	o.internal = &do.dec
+	o.aux = &do.dec
 	return ObjectValue(o), nil
 }
 
@@ -400,7 +400,7 @@ func thisTextDecoder(r *Realm, this Value, method string) (*textDecoder, error) 
 	if err != nil {
 		return nil, err
 	}
-	return o.internal.(*textDecoder), nil
+	return o.rawInternal().(*textDecoder), nil
 }
 
 func textDecoderEncoding(r *Realm, this Value, args []Value) (Value, error) {
@@ -684,7 +684,8 @@ func (r *Realm) decodeUTF8(d *textDecoder, in []byte, stream bool) (*String, err
 	if cap(u)-len(u) > len(u)/4+64 {
 		u = append([]uint16(nil), u...)
 	}
-	return &String{u: u, n: int32(len(u)), kind: strUTF16}, nil
+	res := makeUTF16String(u)
+	return &res, nil
 }
 
 // putUTF16Rune stores the UTF-16 encoding of the scalar value c at u[k:]
